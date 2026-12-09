@@ -163,6 +163,7 @@ def clear_prepared_exports():
   st.session_state.prepared_backup_json = None
   st.session_state.prepared_all_logs_txt = None
   st.session_state.prepared_recent_txt = None
+  st.session_state.prepared_act_range_txt = None
 
 
 # ★API送信時専用の超強化サニタイザー（Gemini / Muse 共通で稼働・一括置換で二重変換も防止）
@@ -964,7 +965,7 @@ def export_full_backup_json():
 
 
 # ==============================================================================
-# 2.5. AI共有用テキストファイル（4種）生成ヘルパー
+# 2.5. AI共有用テキストファイル（5種）生成ヘルパー
 # ==============================================================================
 def build_settings_txt(world_text, characters):
   """① 世界観・キャラクター関係性設定のプレーンテキスト生成"""
@@ -1105,8 +1106,46 @@ def build_recent_rounds_txt(current_act, target_rounds=30):
   return txt, actual_rounds, None
 
 
+def build_act_range_txt(start_act, end_act):
+  """④ 指定した幕（単体または範囲）の生ログテキストを生成する"""
+  s_act = max(1, int(min(start_act, end_act)))
+  e_act = max(s_act, int(max(start_act, end_act)))
+  target_acts = list(range(s_act, e_act + 1))
+
+  if st.session_state.storage_mode == "legacy":
+    target_set = set(target_acts)
+    ordered_msgs = [
+        m
+        for m in st.session_state.legacy_messages
+        if m.get("act") in target_set and m.get("role") in ("user", "assistant")
+    ]
+  else:
+    missing = [a for a in target_acts if a not in st.session_state.act_cache]
+    for i in range(0, len(missing), 30):
+      chunk = missing[i : i + 30]
+      fetched, err = fetch_acts_batch(chunk)
+      if err:
+        return None, 0, err
+      for a_num, msgs in fetched.items():
+        st.session_state.act_cache[a_num] = msgs
+
+    ordered_msgs = []
+    for a_num in target_acts:
+      for m in st.session_state.act_cache.get(a_num, []):
+        if m.get("role") in ("user", "assistant"):
+          ordered_msgs.append(dict(m, act=m.get("act", a_num)))
+
+  actual_rounds = len(ordered_msgs) // 2
+  label = f"第{s_act}幕" if s_act == e_act else f"第{s_act}〜{e_act}幕"
+  txt = format_raw_logs_txt(
+      ordered_msgs,
+      f"幻想郷 真斉幻想禄：{label} 生ログ（{actual_rounds}ラリー / {len(ordered_msgs)}メッセージ）",
+  )
+  return txt, actual_rounds, None
+
+
 def build_all_logs_txt(current_act):
-  """④ 今まで書いた全幕分の生ログテキストを生成する"""
+  """⑤ 今まで書いた全幕分の生ログテキストを生成する"""
   if st.session_state.storage_mode == "legacy":
     story_msgs = [
         m
@@ -1470,6 +1509,8 @@ if "prepared_all_logs_txt" not in st.session_state:
   st.session_state.prepared_all_logs_txt = None
 if "prepared_recent_txt" not in st.session_state:
   st.session_state.prepared_recent_txt = None
+if "prepared_act_range_txt" not in st.session_state:
+  st.session_state.prepared_act_range_txt = None
 
 current_act = len(st.session_state.summaries) + 1
 current_act_messages = get_act_messages(current_act, auto_fetch=True)
@@ -1721,7 +1762,7 @@ with st.sidebar:
         else:
           st.error(f"⚠️ 巻き戻しの保存に失敗しました: {err}")
 
-  # ★AI共有用テキストファイル出力パネル（4種・任意ラリー数対応）
+  # ★AI共有用テキストファイル出力パネル（5種・任意ラリー数＆特定幕範囲指定対応）
   with st.expander("📤 AI共有用テキスト出力", expanded=False):
     st.caption(
         "他AIへの共有・感想戦・解析用の `.txt` 出力（生文章そのまま・サニタイズなし）"
@@ -1795,7 +1836,78 @@ with st.sidebar:
           key="dl_recent_txt",
       )
 
-    # 4. 今までの全生ログ（オンデマンド生成→DL）
+    st.markdown("---")
+
+    # 4. 特定の幕（単体または範囲指定）の生ログ（オンデマンド生成→DL）
+    st.caption("特定の幕を指定出力（単体なら開始と終了を同じ数字に）")
+    ar_col1, ar_col2 = st.columns(2)
+    with ar_col1:
+      export_start_act = st.number_input(
+          "開始幕",
+          min_value=1,
+          max_value=max(1, current_act),
+          value=current_act,
+          step=1,
+          key="export_start_act_input",
+      )
+    with ar_col2:
+      export_end_act = st.number_input(
+          "終了幕",
+          min_value=1,
+          max_value=max(1, current_act),
+          value=current_act,
+          step=1,
+          key="export_end_act_input",
+      )
+
+    s_disp = min(int(export_start_act), int(export_end_act))
+    e_disp = max(int(export_start_act), int(export_end_act))
+    range_label = (
+        f"第{s_disp}幕" if s_disp == e_disp else f"第{s_disp}〜{e_disp}幕"
+    )
+
+    if st.button(
+        f"🔄 {range_label} の生ログを作成",
+        use_container_width=True,
+        key="btn_build_act_range",
+    ):
+      with st.spinner(f"{range_label} の生ログを集計中..."):
+        ar_txt, ar_cnt, ar_err = build_act_range_txt(s_disp, e_disp)
+        if ar_err:
+          st.error(f"集計失敗: {ar_err}")
+        else:
+          st.session_state.prepared_act_range_txt = {
+              "text": ar_txt,
+              "rounds": ar_cnt,
+              "start": s_disp,
+              "end": e_disp,
+          }
+    if st.session_state.get("prepared_act_range_txt"):
+      ar_info = st.session_state.prepared_act_range_txt
+      ar_s, ar_e = ar_info["start"], ar_info["end"]
+      ar_tag = f"第{ar_s}幕" if ar_s == ar_e else f"第{ar_s}〜{ar_e}幕"
+      ar_fname = (
+          f"gensouroku_act{ar_s}.txt"
+          if ar_s == ar_e
+          else f"gensouroku_act{ar_s}-{ar_e}.txt"
+      )
+      if (ar_s, ar_e) != (s_disp, e_disp):
+        st.caption(
+            f"※ 現在作成済みは {ar_tag} 分です（変更後は上の作成ボタンを再押下）"
+        )
+      st.download_button(
+          f"📥 {ar_tag}生ログ・{ar_info['rounds']}ラリー ({len(ar_info['text']):,}字)",
+          data=ar_info["text"].encode("utf-8"),
+          file_name=ar_fname,
+          mime="text/plain",
+          use_container_width=True,
+          type="primary",
+          key="dl_act_range_txt",
+      )
+
+    st.markdown("---")
+
+    # 5. 今までの全生ログ（オンデマンド生成→DL）
     if st.button(
         "🔄 今までの全生ログを作成",
         use_container_width=True,
@@ -2128,6 +2240,23 @@ elif st.session_state.selected_act is not None:
 
   reminiscence_messages = get_act_messages(target_act, auto_fetch=True)
   if reminiscence_messages:
+    story_only_msgs = [
+        dict(m, act=m.get("act", target_act))
+        for m in reminiscence_messages
+        if m.get("role") in ("user", "assistant")
+    ]
+    if story_only_msgs:
+      act_dl_txt = format_raw_logs_txt(
+          story_only_msgs,
+          f"幻想郷 真斉幻想禄：第{target_act}幕 生ログ（{len(story_only_msgs) // 2}ラリー / {len(story_only_msgs)}メッセージ）",
+      )
+      st.download_button(
+          f"📥 この幕（第 {target_act} 幕）の生ログをテキスト保存 ({len(act_dl_txt):,}字)",
+          data=act_dl_txt.encode("utf-8"),
+          file_name=f"gensouroku_act{target_act}.txt",
+          mime="text/plain",
+          key=f"dl_reminiscence_act_{target_act}",
+      )
     for msg in reminiscence_messages:
       display_novel_entry(msg["role"], msg["content"])
   else:
