@@ -133,35 +133,57 @@ CUSTOM_SAFETY_SETTINGS = [
     ),
 ]
 
-# ★幻想郷の気まぐれ（裏ダイス）で抽選する「外部からの自然なきっかけ」シード
-SECRET_ENCOUNTER_SEEDS = [
+# ★幻想郷の気まぐれ（裏ダイス）：通常シード（日常・商売・噂・勢力動向）
+SECRET_NORMAL_SEEDS = [
     "【商売・行商・便乗の持ち込み】闘技場や人集まりの噂を嗅ぎつけた者が、薬売り・道具・屋台・興行への協賛・ちょっとした取引などの実利を目的に、自分たちの都合で接触してくる（またはその来訪・取り次ぎ・噂が舞い込む）。",
     "【噂を聞きつけた物見遊山・野次馬・腕試し】退屈を持て余した者や強者との手合わせを面白がる者が、闘技場や真斉の噂を聞いて気まぐれに顔を出しに来る、あるいは遠巻きにちょっかいを掛けてくる。",
     "【外部からの書状・使い魔・伝言】今いる場所の外から、まだ縁の薄い勢力や人物による手紙・使い魔・差し入れ・探りの伝言が届き、新しい場所や勢力へ繋がるきっかけが生まれる。",
     "【偶発的なすれ違い・日常の小さな騒動】門前・道中・窓の外・館の周辺・人里の気配などで、別の東方キャラクターが巻き起こした小さな騒ぎや日常の用事に偶然出くわす（またはその報せが入る）。",
-    "【別勢力の視察・独自調査】妖怪の飢餓や闘技場による人里の空気の変化に気づいた別勢力の者（寺・道教・永遠亭・旧地獄・天界・古道具屋・人里の有力者など）が、独自の思惑と警戒心をもって探りを入れに現れる。",
+    "【別勢力の視察・独自調査】妖怪の飢餓や闘技場による人里の空気の変化に気づいた別勢力の者（永遠亭・命蓮寺・神霊廟・香霖堂・太陽の畑・旧地獄・天界・妖怪の山など）が、独自の思惑と警戒心をもって探りを入れに現れる。",
     "【気まぐれな訪問・お節介】真斉やその場の人物の予定とは無関係に、普段あまり顔を合わせない東方キャラクターが独自の理由（届け物、暇つぶし、噂の確認、ちょっとした頼み事など）でひょっこり関わりに来る。",
+]
+
+# ★幻想郷の気まぐれ（裏ダイス）：夢・転移・無意識の境界干渉シード
+SECRET_BOUNDARY_SEEDS = [
+    "【夢・転移・無意識による突発的な境界干渉】物理的な距離や密室・扉の制約を無視し、異能の理によって外部の干渉者がふっと現れる（または夢・空間の揺らぎ・無意識の気配として接触してくる）。",
+    "【夢の世界・精神転移の歪みへの苦情や来訪】外の世界の真斉の観測や精神の往来、無意識の干渉によって生じた微かな歪みに気づいた存在が、独自の都合で顔を覗かせる。",
+]
+
+# ★幻想郷の気まぐれ（裏ダイス）：賢者・大御所からの『格のある』干渉シード（超レア枠）
+SECRET_VIP_SEEDS = [
+    "【幻想郷の賢者・大御所による静かな品定めと警告】不殺の闘技場がもたらす『畏怖』の変質、畜生界（鬼傑組）の地上介入、あるいは大結界の因果の外にいる特異点としての真斉の動向を見過ごすわけにいかず、幻想郷の裏の理を司る大物（あるいはその腹心・式神・従者）が明確で重い理由をもって接触・牽制・視察に現れる。",
+    "【境界・後戸・裏の理からの干渉】闘技場が人里や妖怪たちの均衡を揺らし始めた兆しを捉えた超大物が、スキマ・後戸・使い・あるいは人里での不意のすれ違いといった『格に相応しい演出』で姿を現し、真斉に人外の上位存在ならではの底知れない問いや釘刺しを置いていく。",
 ]
 
 
 def roll_secret_encounter_directive(
-    base_rate_percent, turns_since_last, characters, recent_messages
+    base_rate_percent,
+    turns_since_last,
+    turns_since_vip,
+    characters,
+    recent_messages,
 ):
   """真斉には見えない裏ダイスを振り、発動時のみGM用の自然な遭遇きっかけを返す"""
   if base_rate_percent <= 0:
-    return ""
+    return "", None
   # 連続発生を防いで日常のテンポを守る（最低2ターンはクールダウン）
   if turns_since_last < 2:
-    return ""
+    return "", None
 
   # 長く起きていない（5ターン以上）場合は少しずつ確率を上乗せして自然な緩急を作る
   pity_bonus = max(0, turns_since_last - 4) * 0.05
   effective_prob = min(0.75, (base_rate_percent / 100.0) + pity_bonus)
 
   if random.random() >= effective_prob:
-    return ""
+    return "", None
 
-  seed = random.choice(SECRET_ENCOUNTER_SEEDS)
+  # カテゴリ抽選（通常72% / 夢・転移16% / 賢者・大御所レア12%。大御所枠は8ターンクールダウン）
+  if turns_since_vip >= 8:
+    tier = random.choices(
+        ["normal", "boundary", "vip"], weights=[72, 16, 12], k=1
+    )[0]
+  else:
+    tier = random.choices(["normal", "boundary"], weights=[82, 18], k=1)[0]
 
   # 直近ログに名前が出ていない登録済みキャラを抽出（設定済み待機組も自然に拾わせる）
   recent_blob = "\n".join(
@@ -180,6 +202,35 @@ def roll_secret_encounter_directive(
     ):
       underused.append(name)
 
+  if tier == "vip":
+    seed = random.choice(SECRET_VIP_SEEDS)
+    directive = (
+        "\n\n【GM用・裏ディレクション（プレイヤーには非公開・メタ言及厳禁）】\n"
+        "現在の場面が「戦闘の真っ最中」または「二人きりの親密・情愛シーン」である場合は、絶対に水を差さずこの指示を見送ること。\n"
+        "それ以外の場面であれば、幻想郷という世界の奥行きと底知れなさを感じさせるため、以下の『大御所・賢者クラスの干渉』を重厚に織り込むこと。\n"
+        f"- きっかけの方向性：{seed}\n"
+        "- 候補の方向性：八雲紫（または式神の八雲藍）、摩多羅隠岐奈（または丁礼田舞・爾子田里乃）、八意永琳、四季映姫・ヤマザナドゥ、吉弔八千慧など、"
+        "幻想郷や異界の秩序・裏の理を握る大物から、今の場所と情勢にもっとも説得力のある人物（またはその使い）を1名（または1組）選ぶこと。\n"
+        "- 厳守事項：安易に真斉へ好意を示したり軽い雑談で馴れ合ったりせず、『なぜ今この大物が動くのか』という明確かつ重い動機（闘技場による畏怖と均衡の変化、畜生界の介入、特異点たる真斉への監視・興味など）を必ず背景に据え、圧倒的な格の違いと緊張感を漂わせること。直接の顕現が不自然な室内等であれば、スキマ・後戸・使いの者・不穏な文といった予兆に留めてもよい。"
+    )
+    return directive, "vip"
+
+  if tier == "boundary":
+    seed = random.choice(SECRET_BOUNDARY_SEEDS)
+    directive = (
+        "\n\n【GM用・裏ディレクション（プレイヤーには非公開・メタ言及厳禁）】\n"
+        "現在の場面が「戦闘の真っ最中」または「二人きりの親密・情愛シーン」である場合は、絶対に水を差さずこの指示を見送ること。\n"
+        "それ以外の場面（就寝前後、独り言、館の室内、移動中、会話が一息ついた瞬間など）であれば、物理的な距離や扉を飛び越えた以下のきっかけを自然に織り込むこと。\n"
+        f"- きっかけの方向性：{seed}\n"
+        "- 候補の方向性：夢の支配者ドレミー・スイート（就寝時や微睡み、あるいは夢の境界の異常への苦情・観察）、"
+        "外の世界から睡眠中に精神転移してくる同級生・宇佐見菫子、無意識に忍び込む古明地こいし、あるいは空間・境界・夢に縁のある東方キャラクターから、"
+        "今の状況にもっとも自然で面白い人物を1名選ぶこと。\n"
+        "- 注意：突拍子もないギャグにせず、そのキャラクター固有の理屈（菫子なら外の世界で寝たタイミング、ドレミーなら夢の理の乱れや真斉の特殊な精神構造など）を自然に滲ませること。"
+    )
+    return directive, "boundary"
+
+  # --- 通常枠（normal） ---
+  seed = random.choice(SECRET_NORMAL_SEEDS)
   # 約65%はメモ未記載の完全新規東方キャラ寄り、約35%は待機組キャラ寄り（最終判断はAI任せ）
   if underused and random.random() < 0.35:
     picks = random.sample(underused, min(2, len(underused)))
@@ -190,11 +241,11 @@ def roll_secret_encounter_directive(
   else:
     who_hint = (
         "候補の方向性：『不変の基本設定・キャラクター関係性メモ』にまだ名前がない東方キャラクター"
-        "（例：永遠亭の薬売り・命蓮寺・神霊廟・香霖堂・太陽の畑・旧地獄・人間の里の住人・天界・妖怪の山など各地の住人）を優先的に歓迎する。"
+        "（例：永遠亭の薬売りや兎、命蓮寺、神霊廟、香霖堂、太陽の畑、旧地獄、人間の里の住人、天界、妖怪の山など各地の住人）を優先的に歓迎する。"
         "状況に合えば出番の少ない既存キャラでも構わない。"
     )
 
-  return (
+  directive = (
       "\n\n【GM用・裏ディレクション（プレイヤーには非公開・メタ言及厳禁）】\n"
       "現在の場面が「戦闘の真っ最中」または「二人きりの親密・情愛シーン」である場合は、絶対に水を差さずこの指示を見送ること。\n"
       "それ以外の日常・会話・移動・一息ついた場面であれば、物語の世界を外へ自然に広げるため、以下のきっかけをさりげなく1つ織り込むこと。\n"
@@ -202,6 +253,7 @@ def roll_secret_encounter_directive(
       f"- {who_hint}\n"
       "- 注意：いきなり物語の本筋を乗っ取らず、あくまで『幻想郷の住民がそれぞれの利害や日常で勝手に動いている結果、真斉たちの視界に飛び込んできた』という自然な温度感と導入（予兆・来訪・取り次ぎ・鉢合わせ等）に留めること。"
   )
+  return directive, "normal"
 
 
 def is_meta_model(model_name):
@@ -1595,6 +1647,8 @@ if "prepared_act_range_txt" not in st.session_state:
   st.session_state.prepared_act_range_txt = None
 if "turns_since_secret_event" not in st.session_state:
   st.session_state.turns_since_secret_event = 3
+if "turns_since_vip_event" not in st.session_state:
+  st.session_state.turns_since_vip_event = 8
 
 current_act = len(st.session_state.summaries) + 1
 current_act_messages = get_act_messages(current_act, auto_fetch=True)
@@ -1764,7 +1818,7 @@ with st.sidebar:
         "（拒否・エラー時は自動で 4-hydrogen へ切替）"
     )
 
-  # ★幻想郷の気まぐれ遭遇（完全シークレット裏ダイス確率）
+  # ★幻想郷の気まぐれ遭遇（完全シークレット裏ダイス確率：通常＋夢/転移＋大御所レア）
   secret_encounter_rate = st.slider(
       "🎲 気まぐれ遭遇（裏ダイス確率%）",
       min_value=0,
@@ -1773,8 +1827,8 @@ with st.sidebar:
       step=5,
       key="secret_encounter_rate_slider",
       help=(
-          "画面には一切表示せず、裏でサイコロを振って新規キャラや待機キャラの自然な来訪・商売・噂などのきっかけをAIに囁きます"
-          "（戦闘中や二人きりの親密シーンでは自動で見送り・0%でオフ）。"
+          "画面には一切表示せず、裏でサイコロを振って新規・待機キャラの来訪、夢・転移の干渉、"
+          "ごく稀に賢者・大御所の品定め等をAIに囁きます（戦闘中や二人きりの親密シーンでは自動見送り・0%でオフ）。"
       ),
   )
 
@@ -2086,6 +2140,7 @@ with st.sidebar:
         st.session_state.selected_act = None
         st.session_state.just_finished_act = False
         st.session_state.turns_since_secret_event = 3
+        st.session_state.turns_since_vip_event = 8
         st.rerun()
       else:
         st.error(f"⚠️ リセットの保存に失敗しました: {err}")
@@ -2473,9 +2528,10 @@ else:
     sanitized_action = sanitize_for_api(action_input)
 
     # ★裏ダイス抽選（完全シークレット：送信時の最新入力末尾にのみ一時付与・DB未保存）
-    secret_directive = roll_secret_encounter_directive(
+    secret_directive, secret_tier = roll_secret_encounter_directive(
         secret_encounter_rate,
         st.session_state.turns_since_secret_event,
+        st.session_state.turns_since_vip_event,
         st.session_state.characters,
         all_recent_candidates,
     )
@@ -2698,8 +2754,13 @@ else:
       # 裏ダイス経過ターンの更新（発動したかどうかのネタバレは画面に出さない）
       if secret_directive and not used_fallback:
         st.session_state.turns_since_secret_event = 0
+        if secret_tier == "vip":
+          st.session_state.turns_since_vip_event = 0
+        else:
+          st.session_state.turns_since_vip_event += 1
       else:
         st.session_state.turns_since_secret_event += 1
+        st.session_state.turns_since_vip_event += 1
 
       assistant_msg = {
           "role": "assistant",
