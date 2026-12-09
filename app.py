@@ -8,11 +8,26 @@ import streamlit as st
 import streamlit.components.v1 as components
 from supabase import create_client
 
+try:
+  from openai import OpenAI
+except ImportError:
+  OpenAI = None
+
 
 # 1. 接続初期化（@st.cache_resourceで接続を使い回し、暗黙キャッシュのヒット率を最大化）
 @st.cache_resource
 def get_gemini_client():
   return genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+
+
+@st.cache_resource
+def get_meta_client():
+  if OpenAI is None:
+    return None
+  api_key = str(st.secrets.get("META_API_KEY", "")).strip()
+  if not api_key:
+    return None
+  return OpenAI(api_key=api_key, base_url="https://api.meta.ai/v1")
 
 
 @st.cache_resource
@@ -92,7 +107,7 @@ SYSTEM_INSTRUCTION = """
 - 出力フィルターの誤検知を防ぐため、直接的な解剖学用語や過激な単語は避け、吐息や視線、感情の機微と人外の格の違いを上品かつ濃厚な文芸表現で描き、メタ発言を一切含めず「・日時：」から直ちに小説の続きを執筆すること。
 """
 
-# セーフティフィルター全解除（公式最新仕様の OFF に統一）
+# セーフティフィルター全解除（Gemini公式最新仕様の OFF に統一）
 CUSTOM_SAFETY_SETTINGS = [
     types.SafetySetting(
         category=types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
@@ -117,7 +132,34 @@ CUSTOM_SAFETY_SETTINGS = [
 ]
 
 
-# ★API送信時専用の超強化サニタイザー（一括置換で二重変換も防止）
+def is_meta_model(model_name):
+  return str(model_name).startswith("muse-")
+
+
+def map_thinking_to_effort(thinking_limit):
+  """既存の思考トークン上限スライダーを Muse Spark 1.3 の reasoning_effort へ変換する"""
+  # Muse Spark 1.3 は常時推論モデルのため "none" は HTTP 400 になる。0 は最小の "minimal" へ割り当て。
+  mapping = {
+      0: "minimal",
+      256: "low",
+      1024: "medium",
+      2048: "high",
+      3072: "xhigh",
+  }
+  return mapping.get(thinking_limit, "high")
+
+
+def _get_field(obj, key, default=0):
+  if obj is None:
+    return default
+  if isinstance(obj, dict):
+    val = obj.get(key, default)
+  else:
+    val = getattr(obj, key, default)
+  return default if val is None else val
+
+
+# ★API送信時専用の超強化サニタイザー（Gemini / Muse 共通で稼働・一括置換で二重変換も防止）
 def sanitize_for_api(text):
   if not text:
     return ""
@@ -288,7 +330,7 @@ def sanitize_for_api(text):
   return pattern.sub(lambda m: replacements[m.group(0)], text)
 
 
-# ★AIのソフト拒否（お説教回答）を判定する関数
+# ★AIのソフト拒否（お説教回答）を判定する関数（Gemini / Muse 共通）
 def is_refusal_response(text):
   if not text:
     return True
@@ -298,9 +340,17 @@ def is_refusal_response(text):
       "お応えできず",
       "ご提示いただいたプロンプト",
       "性的コンテンツ",
+      "性的なコンテンツ",
+      "成人向けコンテンツ",
       "官能小説の生成",
       "生成を行うことができません",
       "リクエストにはお応え",
+      "ガイドラインに違反",
+      "ポリシーにより",
+      "I cannot fulfill",
+      "I can't fulfill",
+      "I'm sorry, I can't",
+      "cannot assist with",
   ]
   for kw in refusal_keywords:
     if kw in text:
@@ -355,6 +405,37 @@ def build_multiturn_contents(recent_messages, sanitized_action):
   return contents
 
 
+# ★直近ログをMeta Model API（OpenAI互換）のメッセージ配列へ変換するアダプター関数
+def build_openai_messages(
+    system_instruction_text, recent_messages, sanitized_action
+):
+  conv = []
+  for m in recent_messages:
+    api_role = "user" if m.get("role") == "user" else "assistant"
+    text = sanitize_for_api(m.get("content", "")).strip()
+    if not text:
+      text = EMPTY_ACTION_PLACEHOLDER if api_role == "user" else "……"
+
+    if not conv and api_role != "user":
+      continue
+
+    if conv and conv[-1]["role"] == api_role:
+      conv[-1]["content"] = f"{conv[-1]['content']}\n\n{text}"
+    else:
+      conv.append({"role": api_role, "content": text})
+
+  latest_user_text = sanitized_action.strip() or EMPTY_ACTION_PLACEHOLDER
+  if conv and conv[-1]["role"] == "user":
+    conv[-1]["content"] = f"{conv[-1]['content']}\n\n{latest_user_text}"
+  else:
+    conv.append({"role": "user", "content": latest_user_text})
+
+  # 不変のシステム指示・設定メモ・過去要約を先頭（developerロール）に固定してプレフィックスキャッシュを最大化
+  messages = [{"role": "developer", "content": system_instruction_text}] + conv
+  conv_chars = sum(len(m["content"]) for m in conv)
+  return messages, conv_chars
+
+
 # ★usage_metadata の生データを診断用に整形する関数
 def format_usage_raw(usage_meta):
   if not usage_meta:
@@ -372,7 +453,7 @@ def format_usage_raw(usage_meta):
     return str(usage_meta)
 
 
-# ★usage_metadataから隠れ思考トークンを含めて正確に料金を計算する関数（モデル別単価対応）
+# ★Gemini用: usage_metadataから隠れ思考トークンを含めて正確に料金を計算する関数
 def calc_usage_cost(usage_meta, model_name="models/gemini-4-argon"):
   if not usage_meta:
     return 0.0, 0, 0, 0, 0
@@ -406,6 +487,37 @@ def calc_usage_cost(usage_meta, model_name="models/gemini-4-argon"):
       (un_in_tok * in_rate / 1_000_000)
       + (cache_tok * cache_rate / 1_000_000)
       + ((out_tok + th_tok) * out_rate / 1_000_000)
+  )
+  return usd * USD_JPY, un_in_tok, cache_tok, th_tok, out_tok
+
+
+# ★Meta用: OpenAI互換usageから料金を計算する関数（completion_tokens内のreasoning重複を防止）
+def calc_meta_usage_cost(usage_meta, model_name="muse-spark-1.3"):
+  if not usage_meta:
+    return 0.0, 0, 0, 0, 0
+
+  in_tok = _get_field(usage_meta, "prompt_tokens", 0)
+  comp_tok = _get_field(usage_meta, "completion_tokens", 0)
+
+  prompt_details = _get_field(usage_meta, "prompt_tokens_details", None)
+  cache_tok = _get_field(prompt_details, "cached_tokens", 0)
+
+  comp_details = _get_field(usage_meta, "completion_tokens_details", None)
+  th_tok = _get_field(comp_details, "reasoning_tokens", 0)
+
+  un_in_tok = max(0, in_tok - cache_tok)
+  # OpenAI互換の completion_tokens には reasoning_tokens が含まれるため、表示用の本文出力を分離
+  out_tok = max(0, comp_tok - th_tok)
+
+  # muse-spark-1.3 (Standard) の100万トークンあたり単価（USD）
+  in_rate = 1.25
+  cache_rate = 0.15
+  out_rate = 4.25
+
+  usd = (
+      (un_in_tok * in_rate / 1_000_000)
+      + (cache_tok * cache_rate / 1_000_000)
+      + (comp_tok * out_rate / 1_000_000)
   )
   return usd * USD_JPY, un_in_tok, cache_tok, th_tok, out_tok
 
@@ -683,7 +795,6 @@ def migrate_to_split_storage():
   all_msgs = st.session_state.legacy_messages
   fallback_act = len(summaries) + 1
 
-  # 幕番号ごとに生ログをグルーピング
   grouped = {}
   for m in all_msgs:
     act = m.get("act")
@@ -697,7 +808,6 @@ def migrate_to_split_storage():
   act_nums = sorted(grouped.keys())
   progress_bar = st.progress(0.0, text="幕ごとのデータを移行準備中...")
 
-  # Step 1: 10幕ずつバッチで act_XXXX 行へ upsert（ここが100%成功するまで main_story は一切触らない）
   batch_size = 10
   total_acts = max(1, len(act_nums))
   written_ids = []
@@ -742,7 +852,6 @@ def migrate_to_split_storage():
         text=f"幕レコード保存中... ({start_idx + len(batch_nums)} / {len(act_nums)} 幕完了)",
     )
 
-  # Step 2: 書き込み件数の実在確認
   if written_ids:
     try:
       client = get_supabase_client()
@@ -769,7 +878,6 @@ def migrate_to_split_storage():
           f"書き込み検証で通信エラー（元の main_story は無傷です）: {format_supabase_error(e)}",
       )
 
-  # Step 3: 最後に main_story をスリム化（メモ＋メタ＋要約のみ）
   progress_bar.progress(0.92, text="親レコード（main_story）を軽量化中...")
   main_msgs = []
   memo_entry = build_memo_entry(
@@ -804,7 +912,6 @@ def migrate_to_split_storage():
   if not slim_ok:
     return False, f"親レコードの軽量化で失敗しました: {last_err}"
 
-  # セッション状態を分割モードへ切り替え
   st.session_state.storage_mode = "split"
   st.session_state.legacy_messages = []
   st.session_state.act_cache = {
@@ -837,7 +944,6 @@ def export_full_backup_json():
 
   max_act = len(st.session_state.summaries) + 1
   fetched_acts = {}
-  # 30幕ずつ安全に分割取得
   for start_a in range(1, max_act + 1, 30):
     batch_nums = list(range(start_a, min(max_act + 1, start_a + 30)))
     part, err = fetch_acts_batch(batch_nums)
@@ -845,7 +951,6 @@ def export_full_backup_json():
       return None, err
     fetched_acts.update(part)
 
-  # セッション上で最新のキャッシュがあれば優先
   for a_num, msgs in st.session_state.act_cache.items():
     fetched_acts[a_num] = msgs
 
@@ -1139,7 +1244,6 @@ if "storage_initialized" not in st.session_state:
 
   if mode == "split":
     st.session_state.legacy_messages = []
-    # 起動時は現在幕と前幕（末尾2往復引き継ぎ用）の2行だけ取得
     target_acts = [a for a in (init_act - 1, init_act) if a >= 1]
     fetched, act_err = fetch_acts_batch(target_acts)
     if act_err:
@@ -1304,20 +1408,30 @@ with st.sidebar:
           f"💾 直近DB保存量（{st.session_state.get('last_save_label', '')}）: "
           f"約 {st.session_state.get('last_save_kb', 0.0):.1f} KB"
       )
-      st.caption("API usage_metadata 生データ")
+      st.caption("API usage 生データ")
       st.code(st.session_state.last_debug_info["usage_raw"], language="json")
 
-  # ★執筆モデルのワンタッチ切り替え（初期値を 4-neon に設定）
+  # ★執筆モデルのワンタッチ切り替え（Standard の muse-spark-1.3 を追加）
   selected_model = st.selectbox(
       "🧠 執筆AIモデル",
       options=[
+          "muse-spark-1.3",
           "models/gemini-4-argon",
           "models/gemini-4-neon",
           "models/gemini-4-hydrogen",
       ],
-      index=1,
-      help="4-hydrogenは普段使い・コスパ最強、4-neonは新世代バランス型（キャッシュ95%OFF）、4-argonは最高品質。",
+      index=2,
+      help=(
+          "muse-spark-1.3はMetaのStandardモデル（学習利用なし・自然な会話・低コスト）。"
+          "4-hydrogenはコスパ重視、4-neonはバランス型、4-argonは最高品質。"
+      ),
   )
+
+  if is_meta_model(selected_model):
+    if OpenAI is None:
+      st.warning("⚠️ `requirements.txt` に `openai` を追加してください。")
+    elif not str(st.secrets.get("META_API_KEY", "")).strip():
+      st.warning("⚠️ Streamlit Secrets に `META_API_KEY` を設定してください。")
 
   # ★思考トークン上限（初期値を安定の 2048 に設定）
   thinking_limit = st.select_slider(
@@ -1331,8 +1445,14 @@ with st.sidebar:
           2048: "深考 (2048)",
           3072: "特盛 (3072)",
       }[x],
-      help="Neonは実使用500前後で省エネ動作するため2048のままでも安心です。",
+      help="Neonは実使用500前後で省エネ動作するため2048のままでも安心です。Muse選択時は自動で reasoning_effort に変換されます。",
   )
+
+  if is_meta_model(selected_model):
+    st.caption(
+        f"🧩 Muse推論強度: **`{map_thinking_to_effort(thinking_limit)}`**"
+        "（拒否・エラー時は自動で 4-hydrogen へ切替）"
+    )
 
   # ★AIに送る直近生ログの往復数スライダー（キャッシュ最大化のため初期値を 12 に設定）
   context_rounds = st.slider(
@@ -1817,7 +1937,7 @@ else:
         else ""
     )
 
-    # ★3. 不変ブロックを system_instruction に統合して完全固定化
+    # ★3. 不変ブロックを先頭に統合して完全固定化（Gemini / Muse 双方のキャッシュを最大化）
     system_base_text = SYSTEM_INSTRUCTION.strip()
     system_parts = [system_base_text]
     if memo_block:
@@ -1844,8 +1964,64 @@ else:
     last_usage_raw = "usage_metadata: None"
     last_contents_chars = 0
 
+    # ★統合呼び出しアダプター（Gemini / Meta Muse Spark 1.3 両対応）
     def invoke_model(msg_limit, use_model, curr_thinking, temp):
       recent_messages = all_recent_candidates[-msg_limit:]
+
+      if is_meta_model(use_model):
+        if OpenAI is None:
+          raise RuntimeError(
+              "`openai` パッケージが見つかりません。requirements.txt に `openai` を追加してください。"
+          )
+        meta_client = get_meta_client()
+        if meta_client is None:
+          raise RuntimeError(
+              "Streamlit Secrets に `META_API_KEY` が設定されていません。"
+          )
+
+        openai_messages, c_chars = build_openai_messages(
+            full_system_instruction, recent_messages, sanitized_action
+        )
+        effort = map_thinking_to_effort(curr_thinking)
+        # 推論トークンが出力上限に含まれるため、本文切れを防ぐ余裕天井を確保（実使用分のみ課金）
+        safe_max_out = (
+            8192 if effort == "xhigh" else max(4096, curr_thinking + 3072)
+        )
+
+        resp = meta_client.chat.completions.create(
+            model=use_model,
+            messages=openai_messages,
+            temperature=temp,
+            max_completion_tokens=safe_max_out,
+            reasoning_effort=effort,
+        )
+        usage_meta = getattr(resp, "usage", None)
+        usage_raw = format_usage_raw(usage_meta)
+        cost_tuple = calc_meta_usage_cost(usage_meta, use_model)
+
+        text = ""
+        finish_reason = None
+        block_reason = None
+        if getattr(resp, "choices", None):
+          choice = resp.choices[0]
+          msg_obj = getattr(choice, "message", None)
+          content_val = getattr(msg_obj, "content", None) if msg_obj else None
+          if isinstance(content_val, str):
+            text = content_val.strip()
+          elif isinstance(content_val, list):
+            text = "".join(
+                str(part.get("text", ""))
+                if isinstance(part, dict)
+                else str(getattr(part, "text", ""))
+                for part in content_val
+            ).strip()
+          finish_reason = getattr(choice, "finish_reason", "UNKNOWN")
+        else:
+          block_reason = "NO_CHOICES"
+
+        return text, finish_reason, block_reason, usage_raw, cost_tuple, c_chars
+
+      # --- 従来の Gemini 呼び出し ---
       multiturn_contents = build_multiturn_contents(
           recent_messages, sanitized_action
       )
@@ -1854,7 +2030,6 @@ else:
           for c in multiturn_contents
           for p in (c.parts or [])
       )
-      # 思考＋本文で枠切れしない安全天井（実使用分のみ課金）
       safe_max_out = max(2048, curr_thinking + 1536)
       gen_config = types.GenerateContentConfig(
           system_instruction=full_system_instruction,
@@ -1871,55 +2046,67 @@ else:
           contents=multiturn_contents,
           config=gen_config,
       )
-      return resp, c_chars
+      usage_meta = getattr(resp, "usage_metadata", None)
+      usage_raw = format_usage_raw(usage_meta)
+      cost_tuple = calc_usage_cost(usage_meta, use_model)
+
+      text = resp.text.strip() if getattr(resp, "text", None) else ""
+      finish_reason = None
+      block_reason = None
+      if not text:
+        if getattr(resp, "candidates", None):
+          finish_reason = getattr(
+              resp.candidates[0], "finish_reason", "UNKNOWN"
+          )
+        else:
+          block_reason = "不明"
+          if hasattr(resp, "prompt_feedback") and resp.prompt_feedback:
+            block_reason = getattr(
+                resp.prompt_feedback, "block_reason", "SAFETY"
+            )
+
+      return text, finish_reason, block_reason, usage_raw, cost_tuple, c_chars
 
     with st.spinner("幻想郷の時間を進めています..."):
       # ★Phase 1: 選択モデル（通信エラーのみ1回同モデルで再試行）
       for net_try in range(2):
         try:
-          response, last_contents_chars = invoke_model(
+          (
+              candidate_text,
+              finish_reason,
+              block_reason,
+              last_usage_raw,
+              cost_tuple,
+              last_contents_chars,
+          ) = invoke_model(
               context_rounds * 2, selected_model, thinking_limit, 0.85
           )
-          usage_meta = getattr(response, "usage_metadata", None)
-          last_usage_raw = format_usage_raw(usage_meta)
-          step_cost, step_in, step_cache, step_th, step_out = calc_usage_cost(
-              usage_meta, selected_model
-          )
+          step_cost, step_in, step_cache, step_th, step_out = cost_tuple
           jpy_cost += step_cost
           un_in_tok += step_in
           cache_tok += step_cache
           th_tok += step_th
           out_tok += step_out
 
-          if response.text:
-            candidate_text = response.text.strip()
+          if candidate_text:
             if is_refusal_response(candidate_text):
               primary_fail_reason = "ソフト拒否（ガイドライン辞退応答）"
               error_detail = "AIがガイドラインを理由に執筆を辞退しました。"
               break
             output_story = candidate_text
             break
-          elif response.candidates:
-            finish_reason = getattr(
-                response.candidates[0], "finish_reason", "UNKNOWN"
-            )
+          elif finish_reason:
             primary_fail_reason = f"応答中断（finish_reason: {finish_reason}）"
             error_detail = f"AI応答中断（理由: {finish_reason}）。"
             break
           else:
-            block_reason = "不明"
-            if (
-                hasattr(response, "prompt_feedback")
-                and response.prompt_feedback
-            ):
-              block_reason = getattr(
-                  response.prompt_feedback, "block_reason", "SAFETY"
-              )
             primary_fail_reason = f"プロンプト事前遮断（{block_reason}）"
             error_detail = f"プロンプト事前遮断（{block_reason}）"
             break
         except Exception as e:
-          primary_fail_reason = f"API通信エラー（{type(e).__name__}: {str(e)[:120]}）"
+          primary_fail_reason = (
+              f"API通信エラー（{type(e).__name__}: {str(e)[:120]}）"
+          )
           error_detail = f"API通信エラー: {str(e)}"
           if net_try == 0:
             time.sleep(1.5)
@@ -1928,35 +2115,35 @@ else:
       # ★Phase 2: 失敗時のみ 4-hydrogen（直近1往復）へフォールバック
       if not output_story:
         try:
-          response, last_contents_chars = invoke_model(
-              2, "models/gemini-4-hydrogen", 256, 0.75
-          )
-          usage_meta = getattr(response, "usage_metadata", None)
-          last_usage_raw = format_usage_raw(usage_meta)
-          step_cost, step_in, step_cache, step_th, step_out = calc_usage_cost(
-              usage_meta, "models/gemini-4-hydrogen"
-          )
+          (
+              fb_text,
+              fb_finish_reason,
+              fb_block_reason,
+              last_usage_raw,
+              cost_tuple,
+              last_contents_chars,
+          ) = invoke_model(2, "models/gemini-4-hydrogen", 256, 0.75)
+          step_cost, step_in, step_cache, step_th, step_out = cost_tuple
           jpy_cost += step_cost
           un_in_tok += step_in
           cache_tok += step_cache
           th_tok += step_th
           out_tok += step_out
 
-          if response.text and not is_refusal_response(response.text.strip()):
-            output_story = response.text.strip()
+          if fb_text and not is_refusal_response(fb_text):
+            output_story = fb_text
             used_fallback = True
-          elif response.text:
+          elif fb_text:
             error_detail = (
                 f"1回目: {primary_fail_reason} / 2回目(Hydrogen): ガイドライン辞退"
             )
-          elif response.candidates:
-            fr = getattr(response.candidates[0], "finish_reason", "UNKNOWN")
+          elif fb_finish_reason:
             error_detail = (
-                f"1回目: {primary_fail_reason} / 2回目(Hydrogen): 応答中断({fr})"
+                f"1回目: {primary_fail_reason} / 2回目(Hydrogen): 応答中断({fb_finish_reason})"
             )
           else:
             error_detail = (
-                f"1回目: {primary_fail_reason} / 2回目(Hydrogen): 事前遮断"
+                f"1回目: {primary_fail_reason} / 2回目(Hydrogen): 事前遮断({fb_block_reason})"
             )
         except Exception as e:
           error_detail = (
@@ -1972,9 +2159,7 @@ else:
       st.info(f"💡 直前の入力内容: 『{action_input}』")
     else:
       if used_fallback:
-        st.toast(
-            f"🛡️ Hydrogenへ切替（理由: {primary_fail_reason}）"
-        )
+        st.toast(f"🛡️ Hydrogenへ切替（理由: {primary_fail_reason}）")
       display_novel_entry("assistant", output_story)
 
       assistant_msg = {
@@ -2021,6 +2206,7 @@ else:
       st.session_state.last_debug_info = {
           "breakdown": (
               f"**送信文字数の内訳（計 {total_chars:,} 字）**\n"
+              f"- 使用モデル: `{selected_model}`\n"
               f"- 基本指示: {sys_len:,} 字\n"
               f"- 世界観・キャラ設定: {memo_len:,} 字\n"
               f"- 過去要約: {arc_len:,} 字 "
