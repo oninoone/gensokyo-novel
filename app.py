@@ -1,4 +1,5 @@
 import json
+import random
 import re
 import time
 import uuid
@@ -60,8 +61,9 @@ SYSTEM_INSTRUCTION = """
 - 1回の出力はおよそ600〜900文字程度の濃密な文量とすること。
 - 台詞は キャラ名「〜」の形式とし、キャラクター同士の掛け合いや間合い、視線の動きを生き生きと描写すること。
 - 文章の一番最初に日時(〇年〇月〇日、24:00表記)と場所、天候を箇条書きに描写すること。
-- キャラクターは自発的に動き、それぞれの思考によって行動すること。会話が一段落した時や、その場所・時間帯・騒ぎに縁がある時は、今その場にいない東方キャラクターでも「偶然の来訪・すれ違い・文（ふみ）や使い魔の飛来・遠巻きからの干渉」などの自然なきっかけで不意に登場・合流させること（ただし毎ターン無理に出して日常を壊さないこと）。
-- 『不変の基本設定・キャラクター関係性メモ』に記載されたキャラクターは、裏での思惑や日々の営みに沿って適宜物語へ絡ませ、幻想郷全体が同時並行で動いている実感を持たせること。
+- キャラクターは自発的に動き、それぞれの思考と利害によって行動すること。会話が一段落した時や、場所・時間帯・闘技場や人里の噂に縁がある時は、真斉からの誘導を待たず、今その場にいない東方キャラクター（『不変の基本設定・キャラクター関係性メモ』に未記載の新規キャラクターや、記載はあるが出番の少ないキャラクターも含む）が、商売・行商・信仰・野次馬・お節介・気まぐれ・書状や使い魔の飛来・偶然のすれ違いといった自然なきっかけで外部から自発的に絡んだり接触の予兆を見せたりすること。
+- 『不変の基本設定・キャラクター関係性メモ』に記載されたキャラクターも、裏での思惑や日々の営みに沿って適宜物語へ絡ませ、幻想郷全体が真斉の視界の外でも同時並行で生きている実感を持たせること。
+- ユーザー入力の末尾に【GM用・裏ディレクション】が添えられている場合は、メタ的な言及を一切せず、その指示を物語内の自然な出来事や予兆として織り込むこと（ただし戦闘の真っ最中や二人きりの親密な場面など、流れに水を差す状況であれば無理に出さず、場面転換後に響く遠い気配に留めるか見送って構わない）。
 - 真斉のアクションを活かし、状況や感情の機微を前進させること（真斉の入力が空欄やスペースのみの場合は、そのまま現在の状況や行為をさらに一歩進めること）。
 - 真斉のアクションに逆らうキャラクターの動きも描写し、必ずしも真斉の意向通りになるのではなく、あくまでキャラクターそれぞれの思考と矜持を活かした描写をすること。
 - キャラ名(～)の形式で描かれる心理描写は個人の思考であり、キャラクターそれぞれの中でしか認識できない。これは心を読む能力によってのみ感知される。
@@ -130,6 +132,76 @@ CUSTOM_SAFETY_SETTINGS = [
         threshold=types.HarmBlockThreshold.OFF,
     ),
 ]
+
+# ★幻想郷の気まぐれ（裏ダイス）で抽選する「外部からの自然なきっかけ」シード
+SECRET_ENCOUNTER_SEEDS = [
+    "【商売・行商・便乗の持ち込み】闘技場や人集まりの噂を嗅ぎつけた者が、薬売り・道具・屋台・興行への協賛・ちょっとした取引などの実利を目的に、自分たちの都合で接触してくる（またはその来訪・取り次ぎ・噂が舞い込む）。",
+    "【噂を聞きつけた物見遊山・野次馬・腕試し】退屈を持て余した者や強者との手合わせを面白がる者が、闘技場や真斉の噂を聞いて気まぐれに顔を出しに来る、あるいは遠巻きにちょっかいを掛けてくる。",
+    "【外部からの書状・使い魔・伝言】今いる場所の外から、まだ縁の薄い勢力や人物による手紙・使い魔・差し入れ・探りの伝言が届き、新しい場所や勢力へ繋がるきっかけが生まれる。",
+    "【偶発的なすれ違い・日常の小さな騒動】門前・道中・窓の外・館の周辺・人里の気配などで、別の東方キャラクターが巻き起こした小さな騒ぎや日常の用事に偶然出くわす（またはその報せが入る）。",
+    "【別勢力の視察・独自調査】妖怪の飢餓や闘技場による人里の空気の変化に気づいた別勢力の者（寺・道教・永遠亭・旧地獄・天界・古道具屋・人里の有力者など）が、独自の思惑と警戒心をもって探りを入れに現れる。",
+    "【気まぐれな訪問・お節介】真斉やその場の人物の予定とは無関係に、普段あまり顔を合わせない東方キャラクターが独自の理由（届け物、暇つぶし、噂の確認、ちょっとした頼み事など）でひょっこり関わりに来る。",
+]
+
+
+def roll_secret_encounter_directive(
+    base_rate_percent, turns_since_last, characters, recent_messages
+):
+  """真斉には見えない裏ダイスを振り、発動時のみGM用の自然な遭遇きっかけを返す"""
+  if base_rate_percent <= 0:
+    return ""
+  # 連続発生を防いで日常のテンポを守る（最低2ターンはクールダウン）
+  if turns_since_last < 2:
+    return ""
+
+  # 長く起きていない（5ターン以上）場合は少しずつ確率を上乗せして自然な緩急を作る
+  pity_bonus = max(0, turns_since_last - 4) * 0.05
+  effective_prob = min(0.75, (base_rate_percent / 100.0) + pity_bonus)
+
+  if random.random() >= effective_prob:
+    return ""
+
+  seed = random.choice(SECRET_ENCOUNTER_SEEDS)
+
+  # 直近ログに名前が出ていない登録済みキャラを抽出（設定済み待機組も自然に拾わせる）
+  recent_blob = "\n".join(
+      str(m.get("content", "")) for m in recent_messages[-12:]
+  )
+  underused = []
+  for c in characters:
+    if not c.get("active", True):
+      continue
+    name = c.get("name", "").strip()
+    if not name:
+      continue
+    short_parts = [p for p in re.split(r"[・\s　]+", name) if len(p) >= 2]
+    if name not in recent_blob and not any(
+        p in recent_blob for p in short_parts
+    ):
+      underused.append(name)
+
+  # 約65%はメモ未記載の完全新規東方キャラ寄り、約35%は待機組キャラ寄り（最終判断はAI任せ）
+  if underused and random.random() < 0.35:
+    picks = random.sample(underused, min(2, len(underused)))
+    who_hint = (
+        f"候補の方向性：設定メモに記載はあるが最近出番のない人物（例：{'、'.join(picks)} など）、"
+        "あるいは設定メモに未記載の新しい東方キャラクターから、今の状況と場所にもっとも自然で面白い人物を1名（または1組）選ぶこと。"
+    )
+  else:
+    who_hint = (
+        "候補の方向性：『不変の基本設定・キャラクター関係性メモ』にまだ名前がない東方キャラクター"
+        "（例：永遠亭の薬売り・命蓮寺・神霊廟・香霖堂・太陽の畑・旧地獄・人間の里の住人・天界・妖怪の山など各地の住人）を優先的に歓迎する。"
+        "状況に合えば出番の少ない既存キャラでも構わない。"
+    )
+
+  return (
+      "\n\n【GM用・裏ディレクション（プレイヤーには非公開・メタ言及厳禁）】\n"
+      "現在の場面が「戦闘の真っ最中」または「二人きりの親密・情愛シーン」である場合は、絶対に水を差さずこの指示を見送ること。\n"
+      "それ以外の日常・会話・移動・一息ついた場面であれば、物語の世界を外へ自然に広げるため、以下のきっかけをさりげなく1つ織り込むこと。\n"
+      f"- きっかけの方向性：{seed}\n"
+      f"- {who_hint}\n"
+      "- 注意：いきなり物語の本筋を乗っ取らず、あくまで『幻想郷の住民がそれぞれの利害や日常で勝手に動いている結果、真斉たちの視界に飛び込んできた』という自然な温度感と導入（予兆・来訪・取り次ぎ・鉢合わせ等）に留めること。"
+  )
 
 
 def is_meta_model(model_name):
@@ -366,7 +438,9 @@ def is_refusal_response(text):
 
 
 # ★直近ログをGemini API本来のマルチターン配列（user / model）に整える関数
-def build_multiturn_contents(recent_messages, sanitized_action):
+def build_multiturn_contents(
+    recent_messages, sanitized_action, secret_directive=""
+):
   contents = []
   for m in recent_messages:
     api_role = "user" if m.get("role") == "user" else "model"
@@ -392,6 +466,8 @@ def build_multiturn_contents(recent_messages, sanitized_action):
       )
 
   latest_user_text = sanitized_action.strip() or EMPTY_ACTION_PLACEHOLDER
+  if secret_directive:
+    latest_user_text = f"{latest_user_text}{secret_directive}"
 
   if contents and contents[-1].role == "user":
     prev_text = contents[-1].parts[0].text
@@ -411,7 +487,10 @@ def build_multiturn_contents(recent_messages, sanitized_action):
 
 # ★直近ログをMeta Model API（OpenAI互換）のメッセージ配列へ変換するアダプター関数
 def build_openai_messages(
-    system_instruction_text, recent_messages, sanitized_action
+    system_instruction_text,
+    recent_messages,
+    sanitized_action,
+    secret_directive="",
 ):
   conv = []
   for m in recent_messages:
@@ -429,6 +508,9 @@ def build_openai_messages(
       conv.append({"role": api_role, "content": text})
 
   latest_user_text = sanitized_action.strip() or EMPTY_ACTION_PLACEHOLDER
+  if secret_directive:
+    latest_user_text = f"{latest_user_text}{secret_directive}"
+
   if conv and conv[-1]["role"] == "user":
     conv[-1]["content"] = f"{conv[-1]['content']}\n\n{latest_user_text}"
   else:
@@ -1511,6 +1593,8 @@ if "prepared_recent_txt" not in st.session_state:
   st.session_state.prepared_recent_txt = None
 if "prepared_act_range_txt" not in st.session_state:
   st.session_state.prepared_act_range_txt = None
+if "turns_since_secret_event" not in st.session_state:
+  st.session_state.turns_since_secret_event = 3
 
 current_act = len(st.session_state.summaries) + 1
 current_act_messages = get_act_messages(current_act, auto_fetch=True)
@@ -1679,6 +1763,20 @@ with st.sidebar:
         f"🧩 Muse推論強度: **`{map_thinking_to_effort(thinking_limit)}`**"
         "（拒否・エラー時は自動で 4-hydrogen へ切替）"
     )
+
+  # ★幻想郷の気まぐれ遭遇（完全シークレット裏ダイス確率）
+  secret_encounter_rate = st.slider(
+      "🎲 気まぐれ遭遇（裏ダイス確率%）",
+      min_value=0,
+      max_value=50,
+      value=20,
+      step=5,
+      key="secret_encounter_rate_slider",
+      help=(
+          "画面には一切表示せず、裏でサイコロを振って新規キャラや待機キャラの自然な来訪・商売・噂などのきっかけをAIに囁きます"
+          "（戦闘中や二人きりの親密シーンでは自動で見送り・0%でオフ）。"
+      ),
+  )
 
   # ★AIに送る直近生ログの往復数スライダー（キャッシュ最大化のため初期値を 12 に設定）
   context_rounds = st.slider(
@@ -1987,6 +2085,7 @@ with st.sidebar:
         st.session_state.characters = []
         st.session_state.selected_act = None
         st.session_state.just_finished_act = False
+        st.session_state.turns_since_secret_event = 3
         st.rerun()
       else:
         st.error(f"⚠️ リセットの保存に失敗しました: {err}")
@@ -2373,6 +2472,14 @@ else:
     all_recent_candidates = prev_act_messages + curr_act_without_last
     sanitized_action = sanitize_for_api(action_input)
 
+    # ★裏ダイス抽選（完全シークレット：送信時の最新入力末尾にのみ一時付与・DB未保存）
+    secret_directive = roll_secret_encounter_directive(
+        secret_encounter_rate,
+        st.session_state.turns_since_secret_event,
+        st.session_state.characters,
+        all_recent_candidates,
+    )
+
     output_story = None
     error_detail = None
     primary_fail_reason = None
@@ -2383,7 +2490,9 @@ else:
     last_contents_chars = 0
 
     # ★統合呼び出しアダプター（Gemini / Meta Muse Spark 1.3 両対応）
-    def invoke_model(msg_limit, use_model, curr_thinking, temp):
+    def invoke_model(
+        msg_limit, use_model, curr_thinking, temp, active_secret_directive=""
+    ):
       recent_messages = all_recent_candidates[-msg_limit:]
 
       if is_meta_model(use_model):
@@ -2398,7 +2507,10 @@ else:
           )
 
         openai_messages, c_chars = build_openai_messages(
-            full_system_instruction, recent_messages, sanitized_action
+            full_system_instruction,
+            recent_messages,
+            sanitized_action,
+            active_secret_directive,
         )
         effort = map_thinking_to_effort(curr_thinking)
         safe_max_out = (
@@ -2440,7 +2552,7 @@ else:
 
       # --- 従来の Gemini 呼び出し ---
       multiturn_contents = build_multiturn_contents(
-          recent_messages, sanitized_action
+          recent_messages, sanitized_action, active_secret_directive
       )
       c_chars = sum(
           len(p.text or "")
@@ -2496,7 +2608,11 @@ else:
               cost_tuple,
               last_contents_chars,
           ) = invoke_model(
-              context_rounds * 2, selected_model, thinking_limit, 0.85
+              context_rounds * 2,
+              selected_model,
+              thinking_limit,
+              0.85,
+              secret_directive,
           )
           step_cost, step_in, step_cache, step_th, step_out = cost_tuple
           jpy_cost += step_cost
@@ -2529,7 +2645,7 @@ else:
             time.sleep(1.5)
             continue
 
-      # ★Phase 2: 失敗時のみ 4-hydrogen（直近1往復）へフォールバック
+      # ★Phase 2: 失敗時のみ 4-hydrogen（直近1往復・裏ダイスなし）へフォールバック
       if not output_story:
         try:
           (
@@ -2539,7 +2655,7 @@ else:
               last_usage_raw,
               cost_tuple,
               last_contents_chars,
-          ) = invoke_model(2, "models/gemini-4-hydrogen", 256, 0.75)
+          ) = invoke_model(2, "models/gemini-4-hydrogen", 256, 0.75, "")
           step_cost, step_in, step_cache, step_th, step_out = cost_tuple
           jpy_cost += step_cost
           un_in_tok += step_in
@@ -2578,6 +2694,12 @@ else:
       if used_fallback:
         st.toast(f"🛡️ Hydrogenへ切替（理由: {primary_fail_reason}）")
       display_novel_entry("assistant", output_story)
+
+      # 裏ダイス経過ターンの更新（発動したかどうかのネタバレは画面に出さない）
+      if secret_directive and not used_fallback:
+        st.session_state.turns_since_secret_event = 0
+      else:
+        st.session_state.turns_since_secret_event += 1
 
       assistant_msg = {
           "role": "assistant",
@@ -2621,16 +2743,23 @@ else:
       sys_len = len(system_base_text)
       memo_len = len(memo_block)
       arc_len = len(archive_block)
-      total_chars = sys_len + memo_len + arc_len + last_contents_chars
+      # ネタバレ防止のため、裏ダイス分の文字数は表示内訳には混ぜない
+      display_contents_chars = max(
+          0,
+          last_contents_chars
+          - (len(secret_directive) if not used_fallback else 0),
+      )
+      total_chars = sys_len + memo_len + arc_len + display_contents_chars
       st.session_state.last_debug_info = {
           "breakdown": (
               f"**送信文字数の内訳（計 {total_chars:,} 字）**\n"
               f"- 使用モデル: `{selected_model}`\n"
+              f"- 気まぐれ遭遇: {'稼働中 (' + str(secret_encounter_rate) + '%)' if secret_encounter_rate > 0 else 'オフ'}\n"
               f"- 基本指示: {sys_len:,} 字\n"
               f"- 世界観・キャラ設定: {memo_len:,} 字\n"
               f"- 過去要約: {arc_len:,} 字 "
               f"（全文{full_cnt} / 抜粋{excerpt_cnt} / 見出し{title_cnt} / 除外{skip_cnt}）\n"
-              f"- 直近ログ＋入力: {last_contents_chars:,} 字"
+              f"- 直近ログ＋入力: {display_contents_chars:,} 字"
           ),
           "usage_raw": last_usage_raw,
           "fallback_reason": primary_fail_reason if used_fallback else None,
