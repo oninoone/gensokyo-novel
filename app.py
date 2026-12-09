@@ -138,7 +138,6 @@ def is_meta_model(model_name):
 
 def map_thinking_to_effort(thinking_limit):
   """既存の思考トークン上限スライダーを Muse Spark 1.3 の reasoning_effort へ変換する"""
-  # Muse Spark 1.3 は常時推論モデルのため "none" は HTTP 400 になる。0 は最小の "minimal" へ割り当て。
   mapping = {
       0: "minimal",
       256: "low",
@@ -157,6 +156,13 @@ def _get_field(obj, key, default=0):
   else:
     val = getattr(obj, key, default)
   return default if val is None else val
+
+
+def clear_prepared_exports():
+  """物語更新・巻き戻し・リセット時に古い出力キャッシュを破棄する"""
+  st.session_state.prepared_backup_json = None
+  st.session_state.prepared_all_logs_txt = None
+  st.session_state.prepared_recent_txt = None
 
 
 # ★API送信時専用の超強化サニタイザー（Gemini / Muse 共通で稼働・一括置換で二重変換も防止）
@@ -367,11 +373,9 @@ def build_multiturn_contents(recent_messages, sanitized_action):
     if not text:
       text = EMPTY_ACTION_PLACEHOLDER if api_role == "user" else "……"
 
-    # API仕様上、会話配列の先頭は必ず user に揃える
     if not contents and api_role != "user":
       continue
 
-    # 同一ロールが連続した場合は結合してエラーを防止
     if contents and contents[-1].role == api_role:
       prev_text = contents[-1].parts[0].text
       contents[-1] = types.Content(
@@ -386,7 +390,6 @@ def build_multiturn_contents(recent_messages, sanitized_action):
           )
       )
 
-  # 最新のユーザー入力（過去ターン化しても1文字もズレないよう装飾を付けず統一）
   latest_user_text = sanitized_action.strip() or EMPTY_ACTION_PLACEHOLDER
 
   if contents and contents[-1].role == "user":
@@ -430,7 +433,6 @@ def build_openai_messages(
   else:
     conv.append({"role": "user", "content": latest_user_text})
 
-  # 不変のシステム指示・設定メモ・過去要約を先頭（developerロール）に固定してプレフィックスキャッシュを最大化
   messages = [{"role": "developer", "content": system_instruction_text}] + conv
   conv_chars = sum(len(m["content"]) for m in conv)
   return messages, conv_chars
@@ -468,7 +470,6 @@ def calc_usage_cost(usage_meta, model_name="models/gemini-4-argon"):
 
   un_in_tok = max(0, in_tok - cache_tok)
 
-  # モデル別の100万トークンあたり単価（USD）
   if "4-hydrogen" in model_name:
     in_rate = 1.50
     cache_rate = 0.15
@@ -478,7 +479,6 @@ def calc_usage_cost(usage_meta, model_name="models/gemini-4-argon"):
     cache_rate = 0.15
     out_rate = 15.00
   else:
-    # 4-argon 用の単価
     in_rate = 4.00
     cache_rate = 0.20
     out_rate = 20.00
@@ -506,7 +506,6 @@ def calc_meta_usage_cost(usage_meta, model_name="muse-spark-1.3"):
   th_tok = _get_field(comp_details, "reasoning_tokens", 0)
 
   un_in_tok = max(0, in_tok - cache_tok)
-  # OpenAI互換の completion_tokens には reasoning_tokens が含まれるため、表示用の本文出力を分離
   out_tok = max(0, comp_tok - th_tok)
 
   # muse-spark-1.3 (Standard) の100万トークンあたり単価（USD）
@@ -964,6 +963,188 @@ def export_full_backup_json():
   return json.dumps(payload, ensure_ascii=False, indent=2), None
 
 
+# ==============================================================================
+# 2.5. AI共有用テキストファイル（4種）生成ヘルパー
+# ==============================================================================
+def build_settings_txt(world_text, characters):
+  """① 世界観・キャラクター関係性設定のプレーンテキスト生成"""
+  lines = ["=== 幻想郷 真斉幻想禄：世界観・キャラクター設定 ===", ""]
+  lines.append("【世界観・大目標・契約・情勢メモ】")
+  lines.append(world_text.strip() if world_text.strip() else "（未記入）")
+  lines.append("")
+
+  active_chars = [
+      c for c in characters if c.get("active", True) and c.get("name", "").strip()
+  ]
+  inactive_chars = [
+      c
+      for c in characters
+      if not c.get("active", True) and c.get("name", "").strip()
+  ]
+
+  lines.append(f"【登場人物・関係性（AI読込ON：{len(active_chars)}人）】")
+  if active_chars:
+    for c in active_chars:
+      lines.append(f"・{c['name'].strip()}：{c.get('desc', '').strip()}")
+  else:
+    lines.append("（なし）")
+
+  if inactive_chars:
+    lines.append("")
+    lines.append(
+        f"【登場人物・関係性（現在AI読込OFF：{len(inactive_chars)}人）】"
+    )
+    for c in inactive_chars:
+      lines.append(f"・{c['name'].strip()}：{c.get('desc', '').strip()}")
+
+  return "\n".join(lines).strip() + "\n"
+
+
+def build_summaries_txt(summaries):
+  """② 全幕のあらすじ要約のみのプレーンテキスト生成"""
+  lines = [
+      f"=== 幻想郷 真斉幻想禄：あらすじ要約（全 {len(summaries)} 幕） ===",
+      "",
+  ]
+  if not summaries:
+    lines.append("（まだ要約された幕はありません）")
+  else:
+    for idx, s in enumerate(summaries, start=1):
+      lines.append(f"--- 第 {idx} 幕 ---")
+      lines.append(s.strip())
+      lines.append("")
+  return "\n".join(lines).strip() + "\n"
+
+
+def format_raw_logs_txt(messages_with_act, header_title):
+  """生ログ配列をAIにも人間にも読みやすいプレーンテキストに整形する（サニタイズなし）"""
+  lines = [f"=== {header_title} ===", ""]
+  if not messages_with_act:
+    lines.append("（保存されている生ログはありません）")
+    return "\n".join(lines).strip() + "\n"
+
+  last_act = None
+  for m in messages_with_act:
+    act_num = m.get("act")
+    if act_num is not None and act_num != last_act:
+      lines.append(f"================ 第 {act_num} 幕 ================")
+      lines.append("")
+      last_act = act_num
+
+    role = m.get("role", "")
+    content = (m.get("content") or "").strip()
+    if role == "user":
+      display_act = content if content else "（入力なし・そのまま進行）"
+      lines.append(f"【真斉のアクション】\n{display_act}")
+    else:
+      lines.append(content)
+    lines.append("")
+    lines.append("---")
+    lines.append("")
+
+  return "\n".join(lines).strip() + "\n"
+
+
+def build_recent_rounds_txt(current_act, target_rounds=30):
+  """③ 指定した直近ラリー数（target_rounds × 2メッセージ）の生ログテキストを生成する"""
+  needed_msgs = max(1, int(target_rounds)) * 2
+
+  if st.session_state.storage_mode == "legacy":
+    story_msgs = [
+        m
+        for m in st.session_state.legacy_messages
+        if m.get("act", 1) >= 1 and m.get("role") in ("user", "assistant")
+    ]
+    sliced = story_msgs[-needed_msgs:]
+    actual_rounds = len(sliced) // 2
+    txt = format_raw_logs_txt(
+        sliced,
+        f"幻想郷 真斉幻想禄：直近生ログ（{actual_rounds}ラリー / {len(sliced)}メッセージ）",
+    )
+    return txt, actual_rounds, None
+
+  # 分割モード：最新幕から必要分だけさかのぼって取得（DB負荷を最小限に抑える）
+  collected_by_act = {}
+  total_collected = 0
+  cursor = current_act
+
+  while cursor >= 1 and total_collected < needed_msgs:
+    batch_start = max(1, cursor - 9)
+    batch_nums = list(range(batch_start, cursor + 1))
+    missing = [a for a in batch_nums if a not in st.session_state.act_cache]
+    if missing:
+      fetched, err = fetch_acts_batch(missing)
+      if err:
+        return None, 0, err
+      for a_num, msgs in fetched.items():
+        st.session_state.act_cache[a_num] = msgs
+
+    for a_num in sorted(batch_nums, reverse=True):
+      msgs = [
+          dict(m, act=m.get("act", a_num))
+          for m in st.session_state.act_cache.get(a_num, [])
+          if m.get("role") in ("user", "assistant")
+      ]
+      collected_by_act[a_num] = msgs
+      total_collected += len(msgs)
+      if total_collected >= needed_msgs:
+        break
+
+    cursor = batch_start - 1
+
+  ordered_msgs = []
+  for a_num in sorted(collected_by_act.keys()):
+    ordered_msgs.extend(collected_by_act[a_num])
+
+  sliced = ordered_msgs[-needed_msgs:]
+  actual_rounds = len(sliced) // 2
+  txt = format_raw_logs_txt(
+      sliced,
+      f"幻想郷 真斉幻想禄：直近生ログ（{actual_rounds}ラリー / {len(sliced)}メッセージ）",
+  )
+  return txt, actual_rounds, None
+
+
+def build_all_logs_txt(current_act):
+  """④ 今まで書いた全幕分の生ログテキストを生成する"""
+  if st.session_state.storage_mode == "legacy":
+    story_msgs = [
+        m
+        for m in st.session_state.legacy_messages
+        if m.get("act", 1) >= 1 and m.get("role") in ("user", "assistant")
+    ]
+    actual_rounds = len(story_msgs) // 2
+    txt = format_raw_logs_txt(
+        story_msgs,
+        f"幻想郷 真斉幻想禄：全生ログ（全{actual_rounds}ラリー / 第1〜{current_act}幕）",
+    )
+    return txt, actual_rounds, None
+
+  fetched_acts = {}
+  for start_a in range(1, current_act + 1, 30):
+    batch_nums = list(range(start_a, min(current_act + 1, start_a + 30)))
+    part, err = fetch_acts_batch(batch_nums)
+    if err:
+      return None, 0, err
+    fetched_acts.update(part)
+
+  for a_num, msgs in st.session_state.act_cache.items():
+    fetched_acts[a_num] = msgs
+
+  ordered_msgs = []
+  for a_num in sorted(fetched_acts.keys()):
+    for m in fetched_acts[a_num]:
+      if m.get("role") in ("user", "assistant"):
+        ordered_msgs.append(dict(m, act=m.get("act", a_num)))
+
+  actual_rounds = len(ordered_msgs) // 2
+  txt = format_raw_logs_txt(
+      ordered_msgs,
+      f"幻想郷 真斉幻想禄：全生ログ（全{actual_rounds}ラリー / 第1〜{current_act}幕）",
+  )
+  return txt, actual_rounds, None
+
+
 def get_act_messages(act_num, auto_fetch=True):
   """指定幕の生ログを取得する（分割モード時は未読込ならオンデマンド取得）"""
   if act_num < 1:
@@ -1285,6 +1466,10 @@ if "scroll_action" not in st.session_state:
   st.session_state.scroll_action = None
 if "prepared_backup_json" not in st.session_state:
   st.session_state.prepared_backup_json = None
+if "prepared_all_logs_txt" not in st.session_state:
+  st.session_state.prepared_all_logs_txt = None
+if "prepared_recent_txt" not in st.session_state:
+  st.session_state.prepared_recent_txt = None
 
 current_act = len(st.session_state.summaries) + 1
 current_act_messages = get_act_messages(current_act, auto_fetch=True)
@@ -1510,6 +1695,7 @@ with st.sidebar:
         curr_list.pop()  # user
         ok, err = save_act_row(current_act, curr_list)
         if ok:
+          clear_prepared_exports()
           st.toast("直前の1往復を巻き戻しました")
           st.rerun()
         else:
@@ -1529,10 +1715,112 @@ with st.sidebar:
             st.session_state.characters,
         )
         if ok:
+          clear_prepared_exports()
           st.toast("直前の1往復を巻き戻しました")
           st.rerun()
         else:
           st.error(f"⚠️ 巻き戻しの保存に失敗しました: {err}")
+
+  # ★AI共有用テキストファイル出力パネル（4種・任意ラリー数対応）
+  with st.expander("📤 AI共有用テキスト出力", expanded=False):
+    st.caption(
+        "他AIへの共有・感想戦・解析用の `.txt` 出力（生文章そのまま・サニタイズなし）"
+    )
+
+    # 1. 世界観・キャラ設定（即DL）
+    settings_txt = build_settings_txt(
+        st.session_state.world_text, st.session_state.characters
+    )
+    st.download_button(
+        f"📥 世界観・キャラ設定 ({len(settings_txt):,}字)",
+        data=settings_txt.encode("utf-8"),
+        file_name=f"gensouroku_settings_act{current_act}.txt",
+        mime="text/plain",
+        use_container_width=True,
+        key="dl_settings_txt",
+    )
+
+    # 2. 要約のみ（即DL）
+    summaries_txt = build_summaries_txt(st.session_state.summaries)
+    st.download_button(
+        f"📥 要約のみ・あらすじ ({len(summaries_txt):,}字)",
+        data=summaries_txt.encode("utf-8"),
+        file_name=f"gensouroku_summaries_act{current_act}.txt",
+        mime="text/plain",
+        use_container_width=True,
+        key="dl_summaries_txt",
+    )
+
+    st.markdown("---")
+
+    # 3. 任意の直近ラリー生ログ（オンデマンド生成→DL）
+    export_recent_rounds = st.number_input(
+        "直近生ログのラリー数",
+        min_value=1,
+        max_value=max(500, total_rounds),
+        value=30,
+        step=5,
+        key="export_recent_rounds_input",
+    )
+    if st.button(
+        f"🔄 直近 {export_recent_rounds} ラリーの生ログを作成",
+        use_container_width=True,
+        key="btn_build_recent",
+    ):
+      with st.spinner(f"直近 {export_recent_rounds} ラリーを集計中..."):
+        r_txt, r_cnt, r_err = build_recent_rounds_txt(
+            current_act, int(export_recent_rounds)
+        )
+        if r_err:
+          st.error(f"集計失敗: {r_err}")
+        else:
+          st.session_state.prepared_recent_txt = {
+              "text": r_txt,
+              "rounds": r_cnt,
+              "requested": int(export_recent_rounds),
+          }
+    if st.session_state.get("prepared_recent_txt"):
+      r_info = st.session_state.prepared_recent_txt
+      if r_info.get("requested") != int(export_recent_rounds):
+        st.caption(
+            f"※ 現在作成済みは {r_info['rounds']} ラリー分です（変更後は上の作成ボタンを再押下）"
+        )
+      st.download_button(
+          f"📥 直近{r_info['rounds']}ラリー生ログ ({len(r_info['text']):,}字)",
+          data=r_info["text"].encode("utf-8"),
+          file_name=f"gensouroku_recent{r_info['rounds']}_act{current_act}.txt",
+          mime="text/plain",
+          use_container_width=True,
+          type="primary",
+          key="dl_recent_txt",
+      )
+
+    # 4. 今までの全生ログ（オンデマンド生成→DL）
+    if st.button(
+        "🔄 今までの全生ログを作成",
+        use_container_width=True,
+        key="btn_build_all_logs",
+    ):
+      with st.spinner("全幕の生ログを集計中..."):
+        a_txt, a_cnt, a_err = build_all_logs_txt(current_act)
+        if a_err:
+          st.error(f"集計失敗: {a_err}")
+        else:
+          st.session_state.prepared_all_logs_txt = {
+              "text": a_txt,
+              "rounds": a_cnt,
+          }
+    if st.session_state.get("prepared_all_logs_txt"):
+      a_info = st.session_state.prepared_all_logs_txt
+      st.download_button(
+          f"📥 全生ログ・{a_info['rounds']}ラリー ({len(a_info['text']):,}字)",
+          data=a_info["text"].encode("utf-8"),
+          file_name=f"gensouroku_all_logs_act{current_act}.txt",
+          mime="text/plain",
+          use_container_width=True,
+          type="primary",
+          key="dl_all_logs_txt",
+      )
 
   with st.expander("💾 バックアップ・緊急ツール", expanded=False):
     st.caption(
@@ -1582,6 +1870,7 @@ with st.sidebar:
       st.session_state.act_cache = {1: []}
       ok, err = save_main_row([], "", [], allow_empty=True)
       if ok:
+        clear_prepared_exports()
         st.session_state.world_text = ""
         st.session_state.characters = []
         st.session_state.selected_act = None
@@ -1983,7 +2272,6 @@ else:
             full_system_instruction, recent_messages, sanitized_action
         )
         effort = map_thinking_to_effort(curr_thinking)
-        # 推論トークンが出力上限に含まれるため、本文切れを防ぐ余裕天井を確保（実使用分のみ課金）
         safe_max_out = (
             8192 if effort == "xhigh" else max(4096, curr_thinking + 3072)
         )
@@ -2177,6 +2465,8 @@ else:
             for m in st.session_state.legacy_messages
             if m.get("act") == current_act
         ]
+
+      clear_prepared_exports()
 
       sum_cost = 0.0
       finished_this_turn = False
