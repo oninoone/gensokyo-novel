@@ -1,3 +1,4 @@
+import html
 import json
 import random
 import re
@@ -1525,6 +1526,12 @@ st.markdown(
     }
     .user-entry, .user-entry p {
         color: #8c95a0 !important;
+        font-size: 1.08rem !important;
+        line-height: 1.95 !important;
+        letter-spacing: 0.03em !important;
+        margin-bottom: 1.4em !important;
+        white-space: pre-wrap !important;
+        word-break: break-word !important;
     }
 
     /* ★右下の「Press Ctrl+Enter to submit form」を確実に非表示にする */
@@ -1697,13 +1704,18 @@ progress_val = min(act_rounds / WINDOW_ROUNDS, 1.0)
 
 def display_novel_entry(role, content):
   if role == "user":
+    safe_text = (
+        html.escape(content)
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .replace("\n", "<br>")
+    )
     st.markdown(
-        f'<div class="user-entry">\n\n{content}\n\n</div>',
+        f'<div class="user-entry">{safe_text}</div>',
         unsafe_allow_html=True,
     )
   else:
     st.markdown(content)
-
 
 active_char_count = sum(
     1 for c in st.session_state.characters if c.get("active", True)
