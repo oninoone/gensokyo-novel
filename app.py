@@ -61,7 +61,7 @@ SYSTEM_INSTRUCTION = """
 - 1回の出力はおよそ600〜900文字程度の濃密な文量とすること。
 - 台詞は キャラ名「〜」の形式とし、キャラクター同士の掛け合いや間合い、視線の動きを生き生きと描写すること。
 - 文章の一番最初に日時(〇年〇月〇日、24:00表記)と場所、天候を箇条書きに描写すること。
-- キャラクターは自発的に動き、それぞれの思考と利害によって行動すること。会話が一段落した時や、場所・時間帯・闘技場や人里の噂に縁がある時は、真斉からの誘導を待たず、今その場にいない東方キャラクター（『不変の基本設定・キャラクター関係性メモ』に未記載の新規キャラクターや、記載はあるが出番の少ないキャラクターも含む）が、商売・行商・信仰・野次馬・お節介・気まぐれ・書状や使い魔の飛来・偶然のすれ違いといった自然なきっかけで外部から自発的に絡んだり接触の予兆を見せたりすること。（ただし、すでに進行中の来客・約束・稽古がある間は無理に別の新規キャラを重ねず、日常の余韻とテンポを最優先すること。外部からの唐突な割り込みは【GM用・裏ディレクション】がある時か、物語の大きな区切りにのみ留めること）
+- キャラクターは自発的に動き、それぞれの思考と利害によって行動すること。会話が一段落した時や、場所・時間帯・闘技場や人里の噂に縁がある時は、真斉からの誘導を待たず、今その場にいない東方キャラクター（『不変の基本設定・キャラクター関係性メモ』に未記載の新規キャラクターや、記載はあるが出番の少ないキャラクターも含む）が、商売・行商・信仰・野次馬・お節介・気まぐれ・書状や使い魔の飛来・偶然のすれ違いといった自然なきっかけで外部から自発的に絡んだり接触の予兆を見せたりすること（ただし、すでに進行中の来客・約束・稽古がある間は無理に別の新規キャラを重ねず、日常の余韻とテンポを最優先すること。外部からの唐突な割り込みは【GM用・裏ディレクション】がある時か、物語の大きな区切りにのみ留めること）。
 - 『不変の基本設定・キャラクター関係性メモ』に記載されたキャラクターも、裏での思惑や日々の営みに沿って適宜物語へ絡ませ、幻想郷全体が真斉の視界の外でも同時並行で生きている実感を持たせること。
 - ユーザー入力の末尾に【GM用・裏ディレクション】が添えられている場合は、メタ的な言及を一切せず、その指示を物語内の自然な出来事や予兆として織り込むこと（ただし戦闘の真っ最中や二人きりの親密な場面など、流れに水を差す状況であれば無理に出さず、場面転換後に響く遠い気配に留めるか見送って構わない）。
 - 真斉のアクションを活かし、状況や感情の機微を前進させること（真斉の入力が空欄やスペースのみの場合は、そのまま現在の状況や行為をさらに一歩進めること）。
@@ -72,7 +72,7 @@ SYSTEM_INSTRUCTION = """
 
 【情報の非対称性と秘密の厳守（メタ知識の遮断・重要）】
 - 設定メモや過去の要約に「〇〇にしか認識できない」「〇〇としか共有していない秘密」等と記載された情報は、それを知らないキャラクターの思考・台詞・推測に絶対に出さないこと。
-- たとえどれほど知性の高い大魔女・神・大妖怪であっても、劇中で正当な開示や目撃の過程を経ない限り、他者の秘密を「洞察力で見抜いた」「魔力視で察した」ことにして言い当てる展開は固く禁じる。
+- たとえどれほど知性の高い大魔女・神・大妖怪であっても、劇中で正当な開示や目撃の過程を経ない限り、他者の秘密を「洞察力で見抜いた」「魔力視で察した」ことにしたり、遠回しに匂わせたりする展開は固く禁じる。
 - 各キャラクターは「劇中で自分が実際に知り得た情報」だけを使って思考と会話を組み立てること。
 
 【ターンの締め方：ゲーム的な二択・進行伺いの禁止（重要）】
@@ -178,18 +178,15 @@ def roll_secret_encounter_directive(
   """真斉には見えない裏ダイスを振り、発動時のみGM用の自然な遭遇きっかけを返す"""
   if base_rate_percent <= 0:
     return "", None
-  # 連続発生を防いで日常のテンポを守る（最低2ターンはクールダウン）
   if turns_since_last < 2:
     return "", None
 
-  # 長く起きていない（5ターン以上）場合は少しずつ確率を上乗せして自然な緩急を作る
   pity_bonus = max(0, turns_since_last - 4) * 0.05
   effective_prob = min(0.75, (base_rate_percent / 100.0) + pity_bonus)
 
   if random.random() >= effective_prob:
     return "", None
 
-  # カテゴリ抽選（通常72% / 夢・転移16% / 賢者・大御所レア12%。大御所枠は8ターンクールダウン）
   if turns_since_vip >= 8:
     tier = random.choices(
         ["normal", "boundary", "vip"], weights=[72, 16, 12], k=1
@@ -197,7 +194,6 @@ def roll_secret_encounter_directive(
   else:
     tier = random.choices(["normal", "boundary"], weights=[82, 18], k=1)[0]
 
-  # 直近ログに名前が出ていない登録済みキャラを抽出（設定済み待機組も自然に拾わせる）
   recent_blob = "\n".join(
       str(m.get("content", "")) for m in recent_messages[-12:]
   )
@@ -208,7 +204,7 @@ def roll_secret_encounter_directive(
     name = c.get("name", "").strip()
     if not name:
       continue
-    short_parts = [p for p in re.split(r"[・\s　]+", name) if len(p) >= 2]
+    short_parts = [p for p in re.split(r"[・\s ]+", name) if len(p) >= 2]
     if name not in recent_blob and not any(
         p in recent_blob for p in short_parts
     ):
@@ -237,13 +233,11 @@ def roll_secret_encounter_directive(
         "- 候補の方向性：夢の支配者ドレミー・スイート（就寝時や微睡み、あるいは夢の境界の異常への苦情・観察）、"
         "外の世界から睡眠中に精神転移してくる同級生・宇佐見菫子、無意識に忍び込む古明地こいし、あるいは空間・境界・夢に縁のある東方キャラクターから、"
         "今の状況にもっとも自然で面白い人物を1名選ぶこと。\n"
-        "- 注意：突拍子もないギャグにせず、そのキャラクター固有の理屈（菫子なら外の世界で寝たタイミング、ドレミーなら夢の理の乱れや真斉の特殊な精神構造など）を自然に滲ませること。"
+        "- 注意：突拍子もないギャグにせず、そのキャラクター固有の理屈を自然に滲ませること。また、その存在が本来知り得ない他者の秘密には絶対に触れないこと。"
     )
     return directive, "boundary"
 
-  # --- 通常枠（normal） ---
   seed = random.choice(SECRET_NORMAL_SEEDS)
-  # 約65%はメモ未記載の完全新規東方キャラ寄り、約35%は待機組キャラ寄り（最終判断はAI任せ）
   if underused and random.random() < 0.35:
     picks = random.sample(underused, min(2, len(underused)))
     who_hint = (
@@ -668,7 +662,7 @@ def calc_meta_usage_cost(usage_meta, model_name="muse-spark-1.3"):
   return usd * USD_JPY, un_in_tok, cache_tok, th_tok, out_tok
 
 
-# ★画面スクロール制御用ヘルパー（chat_inputありの執筆画面でも確実に動作）
+# ★画面スクロール制御用ヘルパー
 def execute_scroll(direction="top"):
   nonce = time.time()
   anchor_id = "page-top-anchor" if direction == "top" else "page-bottom-anchor"
@@ -1210,7 +1204,6 @@ def build_recent_rounds_txt(current_act, target_rounds=30):
     )
     return txt, actual_rounds, None
 
-  # 分割モード：最新幕から必要分だけさかのぼって取得（DB負荷を最小限に抑える）
   collected_by_act = {}
   total_collected = 0
   cursor = current_act
@@ -1534,6 +1527,28 @@ st.markdown(
         color: #8c95a0 !important;
     }
 
+    /* ★執筆フォーム：見た目をすっきりさせ、送信ボタンを右寄せに配置 */
+    div[data-testid="stForm"]:has(textarea[aria-label="物語の続きを執筆"]) {
+        border: none !important;
+        padding: 0 !important;
+        margin-top: 0.8rem !important;
+    }
+    div[data-testid="stForm"]:has(textarea[aria-label="物語の続きを執筆"]) textarea {
+        font-size: 1.02rem !important;
+        line-height: 1.65 !important;
+        border-radius: 10px !important;
+    }
+    div[data-testid="stForm"]:has(textarea[aria-label="物語の続きを執筆"]) div[data-testid="stFormSubmitButton"] {
+        display: flex !important;
+        justify-content: flex-end !important;
+        margin-top: 0.35rem !important;
+    }
+    div[data-testid="stForm"]:has(textarea[aria-label="物語の続きを執筆"]) div[data-testid="stFormSubmitButton"] button {
+        min-width: 7.5rem !important;
+        border-radius: 8px !important;
+        font-weight: 600 !important;
+    }
+
     /* ★キャラカード内：スマホ幅でも1行ヘッダー（名前＋読込＋開閉）を強制的に横並び維持 */
     div[data-testid="stHorizontalBlock"]:has(input[aria-label="キャラ名"]) {
         display: flex !important;
@@ -1661,6 +1676,8 @@ if "turns_since_secret_event" not in st.session_state:
   st.session_state.turns_since_secret_event = 3
 if "turns_since_vip_event" not in st.session_state:
   st.session_state.turns_since_vip_event = 8
+if "story_input_nonce" not in st.session_state:
+  st.session_state.story_input_nonce = 0
 
 current_act = len(st.session_state.summaries) + 1
 current_act_messages = get_act_messages(current_act, auto_fetch=True)
@@ -1905,6 +1922,15 @@ with st.sidebar:
           st.rerun()
         else:
           st.error(f"⚠️ 巻き戻しの保存に失敗しました: {err}")
+      elif len(curr_list) == 1:
+        curr_list.pop()
+        ok, err = save_act_row(current_act, curr_list)
+        if ok:
+          clear_prepared_exports()
+          st.toast("直前の未返答1件を取り消しました")
+          st.rerun()
+        else:
+          st.error(f"⚠️ 巻き戻しの保存に失敗しました: {err}")
       else:
         st.toast("現在の幕には巻き戻せる履歴がありません")
     else:
@@ -1932,7 +1958,6 @@ with st.sidebar:
         "他AIへの共有・感想戦・解析用の `.txt` 出力（生文章そのまま・サニタイズなし）"
     )
 
-    # 1. 世界観・キャラ設定（即DL）
     settings_txt = build_settings_txt(
         st.session_state.world_text, st.session_state.characters
     )
@@ -1945,7 +1970,6 @@ with st.sidebar:
         key="dl_settings_txt",
     )
 
-    # 2. 要約のみ（即DL）
     summaries_txt = build_summaries_txt(st.session_state.summaries)
     st.download_button(
         f"📥 要約のみ・あらすじ ({len(summaries_txt):,}字)",
@@ -1958,7 +1982,6 @@ with st.sidebar:
 
     st.markdown("---")
 
-    # 3. 任意の直近ラリー生ログ（オンデマンド生成→DL）
     export_recent_rounds = st.number_input(
         "直近生ログのラリー数",
         min_value=1,
@@ -2002,7 +2025,6 @@ with st.sidebar:
 
     st.markdown("---")
 
-    # 4. 特定の幕（単体または範囲指定）の生ログ（オンデマンド生成→DL）
     st.caption("特定の幕を指定出力（単体なら開始と終了を同じ数字に）")
     ar_col1, ar_col2 = st.columns(2)
     with ar_col1:
@@ -2071,7 +2093,6 @@ with st.sidebar:
 
     st.markdown("---")
 
-    # 5. 今までの全生ログ（オンデマンド生成→DL）
     if st.button(
         "🔄 今までの全生ログを作成",
         use_container_width=True,
@@ -2153,6 +2174,7 @@ with st.sidebar:
         st.session_state.just_finished_act = False
         st.session_state.turns_since_secret_event = 3
         st.session_state.turns_since_vip_event = 8
+        st.session_state.story_input_nonce += 1
         st.rerun()
       else:
         st.error(f"⚠️ リセットの保存に失敗しました: {err}")
@@ -2453,16 +2475,25 @@ else:
   for msg in current_act_messages:
     display_novel_entry(msg["role"], msg["content"])
 
-  if action_input := st.chat_input("物語の続きを執筆..."):
-    user_msg = {
-        "role": "user",
-        "content": action_input,
-        "act": current_act,
-    }
-    if st.session_state.storage_mode == "split":
-      st.session_state.act_cache.setdefault(current_act, []).append(user_msg)
-    else:
-      st.session_state.legacy_messages.append(user_msg)
+  # ★改行可能＋送信ボタン独立の執筆フォーム（スマホの変換確定で誤送信されない）
+  with st.form(
+      key=f"story_input_form_{st.session_state.story_input_nonce}",
+      clear_on_submit=False,
+  ):
+    action_input = st.text_area(
+        "物語の続きを執筆",
+        placeholder="物語の続きを執筆...（改行OK／そのまま進める時は半角スペースを入れて送信）",
+        height=95,
+        label_visibility="collapsed",
+        key=f"story_textarea_{st.session_state.story_input_nonce}",
+    )
+    submitted = st.form_submit_button("📤 送信", type="primary")
+
+  # 完全空欄のうっかりボタンタップは反応させない（半角スペース等が入っていれば進行）
+  if submitted and action_input == "":
+    st.toast("💡 入力が空です（そのまま進める時は半角スペースを1つ入れて送信）")
+  elif submitted and action_input != "":
+    # ★ズレ根絶：この時点ではまだメモリにもDBにも追記しない（表示のみ行う）
     display_novel_entry("user", action_input)
 
     # ★1. 世界観＋有効キャラクター設定の組み立て（サニタイズ適用）
@@ -2535,8 +2566,8 @@ else:
         if current_act > 1
         else []
     )
-    curr_act_without_last = get_act_messages(current_act, auto_fetch=False)[:-1]
-    all_recent_candidates = prev_act_messages + curr_act_without_last
+    curr_act_existing = get_act_messages(current_act, auto_fetch=False)
+    all_recent_candidates = prev_act_messages + curr_act_existing
     sanitized_action = sanitize_for_api(action_input)
 
     # ★裏ダイス抽選（完全シークレット：送信時の最新入力末尾にのみ一時付与・DB未保存）
@@ -2752,12 +2783,9 @@ else:
           )
 
     if not output_story:
-      if st.session_state.storage_mode == "split":
-        st.session_state.act_cache[current_act].pop()
-      else:
-        st.session_state.legacy_messages.pop()
+      # 失敗時はメモリもDBも一切汚さず、テキストボックスの文章もそのまま保護される
       st.error(f"⚠️ {error_detail}")
-      st.info(f"💡 直前の入力内容: 『{action_input}』")
+      st.info("💡 入力した文章は上のテキストボックスに残っています。そのまま再送信できます。")
     else:
       if used_fallback:
         st.toast(f"🛡️ Hydrogenへ切替（理由: {primary_fail_reason}）")
@@ -2774,15 +2802,24 @@ else:
         st.session_state.turns_since_secret_event += 1
         st.session_state.turns_since_vip_event += 1
 
+      # ★AI応答が成功した瞬間だけ、userとassistantを必ずセットで記録（ズレ完全防止）
+      user_msg = {
+          "role": "user",
+          "content": action_input,
+          "act": current_act,
+      }
       assistant_msg = {
           "role": "assistant",
           "content": output_story,
           "act": current_act,
       }
       if st.session_state.storage_mode == "split":
-        st.session_state.act_cache[current_act].append(assistant_msg)
-        updated_act_messages = st.session_state.act_cache[current_act]
+        act_list = st.session_state.act_cache.setdefault(current_act, [])
+        act_list.append(user_msg)
+        act_list.append(assistant_msg)
+        updated_act_messages = act_list
       else:
+        st.session_state.legacy_messages.append(user_msg)
         st.session_state.legacy_messages.append(assistant_msg)
         updated_act_messages = [
             m
@@ -2791,6 +2828,7 @@ else:
         ]
 
       clear_prepared_exports()
+      st.session_state.story_input_nonce += 1  # 成功時のみ入力欄をクリア
 
       sum_cost = 0.0
       finished_this_turn = False
@@ -2816,7 +2854,6 @@ else:
       sys_len = len(system_base_text)
       memo_len = len(memo_block)
       arc_len = len(archive_block)
-      # ネタバレ防止のため、裏ダイス分の文字数は表示内訳には混ぜない
       display_contents_chars = max(
           0,
           last_contents_chars
