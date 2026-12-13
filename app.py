@@ -2484,6 +2484,8 @@ else:
   with st.form(
       key=f"story_input_form_{st.session_state.story_input_nonce}",
       clear_on_submit=False,
+      enter_to_submit=False,
+      border=False,
   ):
     action_input = st.text_area(
         "物語の続きを執筆",
