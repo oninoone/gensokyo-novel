@@ -1527,9 +1527,12 @@ st.markdown(
         color: #8c95a0 !important;
     }
 
-    /* ★右下の「Press Ctrl+Enter to submit form」を非表示にする */
-    [data-testid="InputInstructions"] {
+    /* ★右下の「Press Ctrl+Enter to submit form」を確実に非表示にする */
+    [data-testid*="Instruction" i],
+    div[data-testid="stTextArea"]:has(textarea[aria-label="物語の続きを執筆"]) > div:not(:has(textarea)),
+    div[data-testid="stTextArea"]:has(textarea[aria-label="物語の続きを執筆"]) div[data-baseweb="textarea"] ~ div {
         display: none !important;
+        visibility: hidden !important;
     }
 
     /* ★執筆フォーム：見た目をすっきりさせ、送信ボタンを右寄せに配置 */
