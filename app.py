@@ -33,6 +33,16 @@ def get_meta_client():
 
 
 @st.cache_resource
+def get_openai_client():
+  if OpenAI is None:
+    return None
+  api_key = str(st.secrets.get("OPENAI_API_KEY", "")).strip()
+  if not api_key:
+    return None
+  return OpenAI(api_key=api_key)
+
+
+@st.cache_resource
 def get_supabase_client():
   return create_client(
       st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_KEY"]
@@ -267,6 +277,10 @@ def is_meta_model(model_name):
   return str(model_name).startswith("muse-")
 
 
+def is_openai_model(model_name):
+  return str(model_name).startswith("gpt-")
+
+
 def map_thinking_to_effort(thinking_limit):
   """既存の思考トークン上限スライダーを Muse Spark 1.3 の reasoning_effort へ変換する"""
   mapping = {
@@ -277,6 +291,19 @@ def map_thinking_to_effort(thinking_limit):
       3072: "xhigh",
   }
   return mapping.get(thinking_limit, "high")
+
+
+def map_thinking_to_openai_effort(thinking_limit):
+  """思考トークン上限スライダーを OpenAI GPT-6 系（Astra / Sol）の reasoning_effort へ変換する"""
+  # GPT-6.3 Astra / GPT-6.2 Sol は none / minimal 非対応（HTTP 400）のため最小を low にする
+  mapping = {
+      0: "low",
+      256: "low",
+      1024: "medium",
+      2048: "high",
+      3072: "xhigh",
+  }
+  return mapping.get(thinking_limit, "medium")
 
 
 def _get_field(obj, key, default=0):
@@ -297,7 +324,7 @@ def clear_prepared_exports():
   st.session_state.prepared_act_range_txt = None
 
 
-# ★API送信時専用の超強化サニタイザー（Gemini / Muse 共通で稼働・一括置換で二重変換も防止）
+# ★API送信時専用の超強化サニタイザー（Gemini / Muse / OpenAI 共通で稼働・一括置換で二重変換も防止）
 def sanitize_for_api(text):
   if not text:
     return ""
@@ -468,12 +495,14 @@ def sanitize_for_api(text):
   return pattern.sub(lambda m: replacements[m.group(0)], text)
 
 
-# ★AIのソフト拒否（お説教回答）を判定する関数（Gemini / Muse 共通）
+# ★AIのソフト拒否（お説教回答）を判定する関数（Gemini / Muse / OpenAI 共通）
 def is_refusal_response(text):
   if not text:
     return True
   refusal_keywords = [
       "安全ガイドライン",
+      "コンテンツポリシー",
+      "利用規約に違反",
       "執筆を辞退",
       "お応えできず",
       "ご提示いただいたプロンプト",
@@ -488,7 +517,12 @@ def is_refusal_response(text):
       "I cannot fulfill",
       "I can't fulfill",
       "I'm sorry, I can't",
+      "I'm sorry, but I can't",
+      "I'm sorry, but I cannot",
       "cannot assist with",
+      "can't assist with",
+      "cannot generate",
+      "can't generate",
   ]
   for kw in refusal_keywords:
     if kw in text:
@@ -544,7 +578,7 @@ def build_multiturn_contents(
   return contents
 
 
-# ★直近ログをMeta Model API（OpenAI互換）のメッセージ配列へ変換するアダプター関数
+# ★直近ログをOpenAI互換（OpenAI / Meta）のメッセージ配列へ変換するアダプター関数
 def build_openai_messages(
     system_instruction_text,
     recent_messages,
@@ -657,6 +691,51 @@ def calc_meta_usage_cost(usage_meta, model_name="muse-spark-1.3"):
 
   usd = (
       (un_in_tok * in_rate / 1_000_000)
+      + (cache_tok * cache_rate / 1_000_000)
+      + (comp_tok * out_rate / 1_000_000)
+  )
+  return usd * USD_JPY, un_in_tok, cache_tok, th_tok, out_tok
+
+
+# ★OpenAI用: GPT-6.3 Astra / GPT-6.2 Sol の料金を計算する関数（長文レート＆キャッシュ書込対応）
+def calc_openai_usage_cost(usage_meta, model_name="gpt-6.3-astra"):
+  if not usage_meta:
+    return 0.0, 0, 0, 0, 0
+
+  in_tok = _get_field(usage_meta, "prompt_tokens", 0)
+  comp_tok = _get_field(usage_meta, "completion_tokens", 0)
+
+  prompt_details = _get_field(usage_meta, "prompt_tokens_details", None)
+  cache_tok = _get_field(prompt_details, "cached_tokens", 0)
+  cache_write_tok = (
+      _get_field(prompt_details, "cache_creation_tokens", 0)
+      or _get_field(prompt_details, "cache_write_tokens", 0)
+      or 0
+  )
+
+  comp_details = _get_field(usage_meta, "completion_tokens_details", None)
+  th_tok = _get_field(comp_details, "reasoning_tokens", 0)
+
+  un_in_tok = max(0, in_tok - cache_tok)
+  plain_in_tok = max(0, un_in_tok - cache_write_tok)
+  out_tok = max(0, comp_tok - th_tok)
+
+  # 272,000入力トークン超は長文レート適用
+  is_long_ctx = in_tok > 272_000
+  if "6.2-sol" in model_name:
+    in_rate = 4.00 if is_long_ctx else 2.00
+    cache_write_rate = 5.00 if is_long_ctx else 2.50
+    cache_rate = 0.20 if is_long_ctx else 0.10
+    out_rate = 15.00 if is_long_ctx else 10.00
+  else:  # gpt-6.3-astra
+    in_rate = 16.00 if is_long_ctx else 8.00
+    cache_write_rate = 20.00 if is_long_ctx else 10.00
+    cache_rate = 0.80 if is_long_ctx else 0.40
+    out_rate = 60.00 if is_long_ctx else 40.00
+
+  usd = (
+      (plain_in_tok * in_rate / 1_000_000)
+      + (cache_write_tok * cache_write_rate / 1_000_000)
       + (cache_tok * cache_rate / 1_000_000)
       + (comp_tok * out_rate / 1_000_000)
   )
@@ -1717,6 +1796,7 @@ def display_novel_entry(role, content):
   else:
     st.markdown(content)
 
+
 active_char_count = sum(
     1 for c in st.session_state.characters if c.get("active", True)
 )
@@ -1824,23 +1904,31 @@ with st.sidebar:
       st.caption("API usage 生データ")
       st.code(st.session_state.last_debug_info["usage_raw"], language="json")
 
-  # ★執筆モデルのワンタッチ切り替え（Standard の muse-spark-1.3 を追加）
+  # ★執筆モデルのワンタッチ切り替え（OpenAI GPT-6.3 Astra / 6.2 Sol を追加・既定は 4-neon）
   selected_model = st.selectbox(
       "🧠 執筆AIモデル",
       options=[
+          "gpt-6.3-astra",
+          "gpt-6.2-sol",
           "muse-spark-1.3",
           "models/gemini-4-argon",
           "models/gemini-4-neon",
           "models/gemini-4-hydrogen",
       ],
-      index=2,
+      index=4,
       help=(
-          "muse-spark-1.3はMetaのStandardモデル（学習利用なし・自然な会話・低コスト）。"
-          "4-hydrogenはコスパ重視、4-neonはバランス型、4-argonは最高品質。"
+          "gpt-6.3-astraはOpenAI最新最上位（高精細なキャラ心理・頭脳戦向け／推論は1024=medium推奨）。"
+          "gpt-6.2-solはOpenAIの高コスパ版。muse-spark-1.3はMetaモデル。"
+          "4-neonは表現自由度とコスパの万能エース、4-hydrogenは節約型、4-argonは最高品質。"
       ),
   )
 
-  if is_meta_model(selected_model):
+  if is_openai_model(selected_model):
+    if OpenAI is None:
+      st.warning("⚠️ `requirements.txt` に `openai` を追加してください。")
+    elif not str(st.secrets.get("OPENAI_API_KEY", "")).strip():
+      st.warning("⚠️ Streamlit Secrets に `OPENAI_API_KEY` を設定してください。")
+  elif is_meta_model(selected_model):
     if OpenAI is None:
       st.warning("⚠️ `requirements.txt` に `openai` を追加してください。")
     elif not str(st.secrets.get("META_API_KEY", "")).strip():
@@ -1858,10 +1946,15 @@ with st.sidebar:
           2048: "深考 (2048)",
           3072: "特盛 (3072)",
       }[x],
-      help="Neonは実使用500前後で省エネ動作するため2048のままでも安心です。Muse選択時は自動で reasoning_effort に変換されます。",
+      help="Neonは実使用500前後で省エネ動作するため2048のままでも安心です。OpenAI/Muse選択時は自動で reasoning_effort に変換されます。",
   )
 
-  if is_meta_model(selected_model):
+  if is_openai_model(selected_model):
+    st.caption(
+        f"🧩 OpenAI推論強度: **`{map_thinking_to_openai_effort(thinking_limit)}`**"
+        "（Astraは標準1024=`medium`でも高精度＆節約／拒否時は自動で 4-hydrogen へ切替）"
+    )
+  elif is_meta_model(selected_model):
     st.caption(
         f"🧩 Muse推論強度: **`{map_thinking_to_effort(thinking_limit)}`**"
         "（拒否・エラー時は自動で 4-hydrogen へ切替）"
@@ -2574,7 +2667,7 @@ else:
         else ""
     )
 
-    # ★3. 不変ブロックを先頭に統合して完全固定化（Gemini / Muse 双方のキャッシュを最大化）
+    # ★3. 不変ブロックを先頭に統合して完全固定化（Gemini / OpenAI / Muse すべてのキャッシュを最大化）
     system_base_text = SYSTEM_INSTRUCTION.strip()
     system_parts = [system_base_text]
     if memo_block:
@@ -2610,11 +2703,69 @@ else:
     last_usage_raw = "usage_metadata: None"
     last_contents_chars = 0
 
-    # ★統合呼び出しアダプター（Gemini / Meta Muse Spark 1.3 両対応）
+    # ★統合呼び出しアダプター（Gemini / OpenAI GPT-6系 / Meta Muse Spark 1.3 三対応）
     def invoke_model(
         msg_limit, use_model, curr_thinking, temp, active_secret_directive=""
     ):
       recent_messages = all_recent_candidates[-msg_limit:]
+
+      if is_openai_model(use_model):
+        if OpenAI is None:
+          raise RuntimeError(
+              "`openai` パッケージが見つかりません。requirements.txt に `openai` を追加してください。"
+          )
+        oa_client = get_openai_client()
+        if oa_client is None:
+          raise RuntimeError(
+              "Streamlit Secrets に `OPENAI_API_KEY` が設定されていません。"
+          )
+
+        openai_messages, c_chars = build_openai_messages(
+            full_system_instruction,
+            recent_messages,
+            sanitized_action,
+            active_secret_directive,
+        )
+        effort = map_thinking_to_openai_effort(curr_thinking)
+        safe_max_out = (
+            16384 if effort == "xhigh" else max(8192, curr_thinking + 6144)
+        )
+
+        # GPT-6.3 Astra / GPT-6.2 Sol は temperature 等を送ると 400 エラーになるため渡さない
+        resp = oa_client.chat.completions.create(
+            model=use_model,
+            messages=openai_messages,
+            max_completion_tokens=safe_max_out,
+            reasoning_effort=effort,
+        )
+        usage_meta = getattr(resp, "usage", None)
+        usage_raw = format_usage_raw(usage_meta)
+        cost_tuple = calc_openai_usage_cost(usage_meta, use_model)
+
+        text = ""
+        finish_reason = None
+        block_reason = None
+        if getattr(resp, "choices", None):
+          choice = resp.choices[0]
+          msg_obj = getattr(choice, "message", None)
+          refusal_val = getattr(msg_obj, "refusal", None) if msg_obj else None
+          content_val = getattr(msg_obj, "content", None) if msg_obj else None
+          if isinstance(content_val, str):
+            text = content_val.strip()
+          elif isinstance(content_val, list):
+            text = "".join(
+                str(part.get("text", ""))
+                if isinstance(part, dict)
+                else str(getattr(part, "text", ""))
+                for part in content_val
+            ).strip()
+          finish_reason = getattr(choice, "finish_reason", "UNKNOWN")
+          if refusal_val and not text:
+            finish_reason = f"refusal: {str(refusal_val)[:80]}"
+        else:
+          block_reason = "NO_CHOICES"
+
+        return text, finish_reason, block_reason, usage_raw, cost_tuple, c_chars
 
       if is_meta_model(use_model):
         if OpenAI is None:
@@ -2718,7 +2869,7 @@ else:
       return text, finish_reason, block_reason, usage_raw, cost_tuple, c_chars
 
     with st.spinner("幻想郷の時間を進めています..."):
-      # ★Phase 1: 選択モデル（通信エラーのみ1回同モデルで再試行）
+      # ★Phase 1: 選択モデル（通信エラーのみ1回同モデルで再試行・400/403系は即フォールバック）
       for net_try in range(2):
         try:
           (
@@ -2762,6 +2913,9 @@ else:
               f"API通信エラー（{type(e).__name__}: {str(e)[:120]}）"
           )
           error_detail = f"API通信エラー: {str(e)}"
+          status_code = getattr(e, "status_code", None)
+          if status_code in (400, 401, 403):
+            break
           if net_try == 0:
             time.sleep(1.5)
             continue
