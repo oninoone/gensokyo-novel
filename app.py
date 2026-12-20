@@ -281,8 +281,24 @@ def is_openai_model(model_name):
   return str(model_name).startswith("gpt-")
 
 
+def is_helium_model(model_name):
+  return "helium" in str(model_name).lower()
+
+
 def map_thinking_to_effort(thinking_limit):
   """既存の思考トークン上限スライダーを Muse Spark 1.3 の reasoning_effort へ変換する"""
+  mapping = {
+      0: "minimal",
+      256: "low",
+      1024: "medium",
+      2048: "high",
+      3072: "xhigh",
+  }
+  return mapping.get(thinking_limit, "high")
+
+
+def map_thinking_to_helium_level(thinking_limit):
+  """思考トークン上限スライダーを Gemini Helium の thinking_level（5段階）へ変換する"""
   mapping = {
       0: "minimal",
       256: "low",
@@ -646,9 +662,9 @@ def calc_usage_cost(usage_meta, model_name="models/gemini-4-argon"):
 
   un_in_tok = max(0, in_tok - cache_tok)
 
-  if "4-hydrogen" in model_name:
+  if is_helium_model(model_name):
     in_rate = 1.50
-    cache_rate = 0.15
+    cache_rate = 0.075  # Helium暗黙キャッシュ読込（95%OFF）
     out_rate = 7.50
   elif "4-neon" in model_name:
     in_rate = 3.00
@@ -1554,7 +1570,7 @@ def retry_pending_save(current_act):
   )
 
 
-# 3. 10往復到達時の自動要約（★裏方の要約は4-hydrogen で固定）
+# 3. 10往復到達時の自動要約（★裏方の要約は gemini-helium で固定）
 def summarize_old_context(raw_messages):
   for slice_count in [len(raw_messages), 6]:
     target_msgs = raw_messages[-slice_count:]
@@ -1574,15 +1590,15 @@ def summarize_old_context(raw_messages):
 """
     try:
       resp = gemini_client.models.generate_content(
-          model="models/gemini-4-hydrogen",
+          model="gemini-helium",
           contents=prompt,
           config=types.GenerateContentConfig(
               safety_settings=CUSTOM_SAFETY_SETTINGS,
-              thinking_config=types.ThinkingConfig(thinking_budget=128),
+              thinking_config=types.ThinkingConfig(thinking_level="low"),
           ),
       )
       sum_cost, _, _, _, _ = calc_usage_cost(
-          getattr(resp, "usage_metadata", None), "models/gemini-4-hydrogen"
+          getattr(resp, "usage_metadata", None), "gemini-helium"
       )
       if resp.text and not is_refusal_response(resp.text):
         return resp.text.strip(), sum_cost
@@ -1904,7 +1920,7 @@ with st.sidebar:
       st.caption("API usage 生データ")
       st.code(st.session_state.last_debug_info["usage_raw"], language="json")
 
-  # ★執筆モデルのワンタッチ切り替え（OpenAI GPT-6.3 Astra / 6.2 Sol を追加・既定は 4-neon）
+  # ★執筆モデルのワンタッチ切り替え（4-hydrogen を gemini-helium へ置換・既定は 4-neon）
   selected_model = st.selectbox(
       "🧠 執筆AIモデル",
       options=[
@@ -1913,13 +1929,13 @@ with st.sidebar:
           "muse-spark-1.3",
           "models/gemini-4-argon",
           "models/gemini-4-neon",
-          "models/gemini-4-hydrogen",
+          "gemini-helium",
       ],
       index=4,
       help=(
           "gpt-6.3-astraはOpenAI最新最上位（高精細なキャラ心理・頭脳戦向け／推論は1024=medium推奨）。"
           "gpt-6.2-solはOpenAIの高コスパ版。muse-spark-1.3はMetaモデル。"
-          "4-neonは表現自由度とコスパの万能エース、4-hydrogenは節約型、4-argonは最高品質。"
+          "4-neonは表現自由度とコスパの万能エース、gemini-heliumはHydrogen後継の高速・節約型（thinking_level対応）、4-argonは最高品質。"
       ),
   )
 
@@ -1946,18 +1962,23 @@ with st.sidebar:
           2048: "深考 (2048)",
           3072: "特盛 (3072)",
       }[x],
-      help="Neonは実使用500前後で省エネ動作するため2048のままでも安心です。OpenAI/Muse選択時は自動で reasoning_effort に変換されます。",
+      help="Neonは実使用500前後で省エネ動作するため2048のままでも安心です。Helium選択時は自動で thinking_level、OpenAI/Muse選択時は reasoning_effort に変換されます。",
   )
 
   if is_openai_model(selected_model):
     st.caption(
         f"🧩 OpenAI推論強度: **`{map_thinking_to_openai_effort(thinking_limit)}`**"
-        "（Astraは標準1024=`medium`でも高精度＆節約／拒否時は自動で 4-hydrogen へ切替）"
+        "（Astraは標準1024=`medium`でも高精度＆節約／拒否時は自動で gemini-helium へ切替）"
     )
   elif is_meta_model(selected_model):
     st.caption(
         f"🧩 Muse推論強度: **`{map_thinking_to_effort(thinking_limit)}`**"
-        "（拒否・エラー時は自動で 4-hydrogen へ切替）"
+        "（拒否・エラー時は自動で gemini-helium へ切替）"
+    )
+  elif is_helium_model(selected_model):
+    st.caption(
+        f"🎈 Helium思考レベル: **`{map_thinking_to_helium_level(thinking_limit)}`**"
+        "（日常会話は 0=`minimal` / 256=`low` 推奨・特盛3072=`xhigh`は長考＆高額化に注意）"
     )
 
   # ★幻想郷の気まぐれ遭遇（完全シークレット裏ダイス確率：通常＋夢/転移＋大御所レア）
@@ -2822,7 +2843,7 @@ else:
 
         return text, finish_reason, block_reason, usage_raw, cost_tuple, c_chars
 
-      # --- 従来の Gemini 呼び出し ---
+      # --- Gemini 呼び出し（Helium は thinking_level 専用・temperature非送信・出力枠は既定に任せる） ---
       multiturn_contents = build_multiturn_contents(
           recent_messages, sanitized_action, active_secret_directive
       )
@@ -2831,17 +2852,25 @@ else:
           for c in multiturn_contents
           for p in (c.parts or [])
       )
-      safe_max_out = max(2048, curr_thinking + 1536)
-      gen_config = types.GenerateContentConfig(
-          system_instruction=full_system_instruction,
-          temperature=temp,
-          max_output_tokens=safe_max_out,
-          safety_settings=CUSTOM_SAFETY_SETTINGS,
-      )
-      if curr_thinking > 0:
-        gen_config.thinking_config = types.ThinkingConfig(
-            thinking_budget=curr_thinking
+      if is_helium_model(use_model):
+        helium_level = map_thinking_to_helium_level(curr_thinking)
+        gen_config = types.GenerateContentConfig(
+            system_instruction=full_system_instruction,
+            safety_settings=CUSTOM_SAFETY_SETTINGS,
+            thinking_config=types.ThinkingConfig(thinking_level=helium_level),
         )
+      else:
+        safe_max_out = max(2048, curr_thinking + 1536)
+        gen_config = types.GenerateContentConfig(
+            system_instruction=full_system_instruction,
+            temperature=temp,
+            max_output_tokens=safe_max_out,
+            safety_settings=CUSTOM_SAFETY_SETTINGS,
+        )
+        if curr_thinking > 0:
+          gen_config.thinking_config = types.ThinkingConfig(
+              thinking_budget=curr_thinking
+          )
       resp = gemini_client.models.generate_content(
           model=use_model,
           contents=multiturn_contents,
@@ -2920,7 +2949,7 @@ else:
             time.sleep(1.5)
             continue
 
-      # ★Phase 2: 失敗時のみ 4-hydrogen（直近1往復・裏ダイスなし）へフォールバック
+      # ★Phase 2: 失敗時のみ gemini-helium（直近1往復・low・裏ダイスなし）へフォールバック
       if not output_story:
         try:
           (
@@ -2930,7 +2959,7 @@ else:
               last_usage_raw,
               cost_tuple,
               last_contents_chars,
-          ) = invoke_model(2, "models/gemini-4-hydrogen", 256, 0.75, "")
+          ) = invoke_model(2, "gemini-helium", 256, 0.75, "")
           step_cost, step_in, step_cache, step_th, step_out = cost_tuple
           jpy_cost += step_cost
           un_in_tok += step_in
@@ -2943,19 +2972,19 @@ else:
             used_fallback = True
           elif fb_text:
             error_detail = (
-                f"1回目: {primary_fail_reason} / 2回目(Hydrogen): ガイドライン辞退"
+                f"1回目: {primary_fail_reason} / 2回目(Helium): ガイドライン辞退"
             )
           elif fb_finish_reason:
             error_detail = (
-                f"1回目: {primary_fail_reason} / 2回目(Hydrogen): 応答中断({fb_finish_reason})"
+                f"1回目: {primary_fail_reason} / 2回目(Helium): 応答中断({fb_finish_reason})"
             )
           else:
             error_detail = (
-                f"1回目: {primary_fail_reason} / 2回目(Hydrogen): 事前遮断({fb_block_reason})"
+                f"1回目: {primary_fail_reason} / 2回目(Helium): 事前遮断({fb_block_reason})"
             )
         except Exception as e:
           error_detail = (
-              f"1回目: {primary_fail_reason} / 2回目(Hydrogen): 通信エラー({e})"
+              f"1回目: {primary_fail_reason} / 2回目(Helium): 通信エラー({e})"
           )
 
     if not output_story:
@@ -2964,7 +2993,7 @@ else:
       st.info("💡 入力した文章は上のテキストボックスに残っています。そのまま再送信できます。")
     else:
       if used_fallback:
-        st.toast(f"🛡️ Hydrogenへ切替（理由: {primary_fail_reason}）")
+        st.toast(f"🛡️ Heliumへ切替（理由: {primary_fail_reason}）")
       display_novel_entry("assistant", output_story)
 
       # 裏ダイス経過ターンの更新（発動したかどうかのネタバレは画面に出さない）
