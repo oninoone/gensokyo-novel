@@ -1,4 +1,4 @@
-"""幻想郷 真斉幻想禄：AI自律内面メモリ（データ管理・幕締め差分更新・ハイブリッド初回生成・ブラインドUI）"""
+"""幻想郷 真斉幻想禄：AI自律内面メモリ（データ管理・幕締め差分更新＆新規キャラ自動登録・ハイブリッド初回生成・ブラインドUI）"""
 import json
 import re
 import uuid
@@ -10,7 +10,7 @@ from story_prompts import (
     sanitize_for_api,
 )
 
-AI_MEMORY_MAX_ANCHORS = 4
+AI_MEMORY_MAX_ANCHORS = 10
 AI_MEMORY_MAX_HISTORY = 5
 
 STOP_SHORT_WORDS = {
@@ -41,6 +41,7 @@ def make_empty_ai_memory():
       "agenda": "",
       "anchors": [],
       "updated_act": 0,
+      "updated_story_date": "",
   }
 
 
@@ -66,6 +67,9 @@ def normalize_ai_memory(mem):
       "agenda": str(mem.get("agenda", "") or "").strip(),
       "anchors": clean_anchors,
       "updated_act": updated_act,
+      "updated_story_date": str(
+          mem.get("updated_story_date", "") or ""
+      ).strip(),
   }
 
 
@@ -108,11 +112,17 @@ def normalize_character(c):
   }
 
 
-def apply_ai_memory_to_character(char_obj, new_mem_dict, act_num):
+def apply_ai_memory_to_character(
+    char_obj, new_mem_dict, act_num, story_date=""
+):
   """更新前のai_memoryをスナップショット退避してから安全に上書きする"""
   current_mem = normalize_ai_memory(char_obj.get("ai_memory"))
   incoming = normalize_ai_memory(new_mem_dict)
   incoming["updated_act"] = int(act_num)
+  if story_date:
+    incoming["updated_story_date"] = str(story_date).strip()
+  elif not incoming["updated_story_date"]:
+    incoming["updated_story_date"] = current_mem.get("updated_story_date", "")
 
   if not has_ai_memory_content(incoming):
     return False
@@ -178,6 +188,36 @@ def extract_json_object(raw_text):
     except Exception:
       pass
   return None
+
+
+def extract_story_time_span(raw_messages, act_summary=""):
+  """幕の生ログ（および要約）から作中開始日時と終了日時を抽出する"""
+  found_dates = []
+  date_line_re = re.compile(
+      r"^[・\-\*\s]*(?:最終時点の)?日時[：:]\s*(.+)$", re.MULTILINE
+  )
+  for m in raw_messages or []:
+    if m.get("role") != "assistant":
+      continue
+    content = str(m.get("content", "") or "")
+    # 先頭数行に書かれる日時行を優先して拾う
+    head = "\n".join(content.splitlines()[:6])
+    match = date_line_re.search(head)
+    if match:
+      val = match.group(1).strip()
+      if val:
+        found_dates.append(val)
+
+  if not found_dates and act_summary:
+    match = date_line_re.search(str(act_summary))
+    if match:
+      val = match.group(1).strip()
+      if val:
+        found_dates.append(val)
+
+  if not found_dates:
+    return "", ""
+  return found_dates[0], found_dates[-1]
 
 
 def compute_shared_name_parts(characters):
@@ -317,6 +357,31 @@ def find_mentioned_characters(characters, text_blob):
   return matched
 
 
+def is_duplicate_character_name(candidate_name, all_characters):
+  """新規追加候補の名前が、既存キャラクター（読込OFF含む）と重複していないか判定する"""
+  cand = str(candidate_name or "").strip()
+  if not cand or len(cand) < 2:
+    return True
+  # 主人公・汎用名詞の誤登録をブロック
+  if cand in STOP_SHORT_WORDS or "真斉" in cand:
+    return True
+
+  cand_norm = re.sub(r"[・\s　（）()【】]+", "", cand).lower()
+  shared_parts = compute_shared_name_parts(all_characters)
+
+  for existing in all_characters:
+    ex_name = str(existing.get("name", "") or "").strip()
+    if not ex_name:
+      continue
+    ex_norm = re.sub(r"[・\s　（）()【】]+", "", ex_name).lower()
+    if cand_norm == ex_norm or cand_norm in ex_norm or ex_norm in cand_norm:
+      return True
+    strong_tokens, _ = extract_character_name_terms(existing, shared_parts, cand)
+    if any(tok == cand for tok in strong_tokens):
+      return True
+  return False
+
+
 def rank_relevant_acts_for_character(
     char_obj,
     all_characters,
@@ -345,9 +410,7 @@ def rank_relevant_acts_for_character(
   if not act_counts:
     return []
 
-  # 1. 主要登場幕（要約/現在幕内で2回以上登場）を新しい順に優先
   major_desc = [a for a, cnt in reversed(act_counts) if cnt >= 2]
-  # 2. 軽微登場幕（1回登場）を新しい順に続ける（生ログ欠損時の繰り上げ候補にもなる）
   minor_desc = [a for a, cnt in reversed(act_counts) if cnt == 1]
   return major_desc + minor_desc
 
@@ -406,7 +469,10 @@ def update_characters_ai_memory_for_act(
     characters,
     world_text="",
 ):
-  """幕締め時に裏で登場キャラのai_memoryを差分更新する（失敗しても物語進行を止めない）"""
+  """幕締め時に裏で既存キャラのai_memory差分更新＋新規対面キャラの自動枠生成を行う"""
+  if not raw_messages:
+    return 0, 0.0, None
+
   conversation_text = "\n".join(
       [
           f"{m.get('role', '')}: {sanitize_for_api(m.get('content', ''))}"
@@ -416,12 +482,26 @@ def update_characters_ai_memory_for_act(
   safe_summary = sanitize_for_api(act_summary or "")
   search_blob = f"{safe_summary}\n{conversation_text}"
 
-  candidates = find_mentioned_characters(characters, search_blob)
-  if not candidates:
-    return 0, 0.0, None
+  start_story_date, end_story_date = extract_story_time_span(
+      raw_messages, safe_summary
+  )
+  if start_story_date and end_story_date and start_story_date != end_story_date:
+    act_time_desc = f"{start_story_date} 〜 {end_story_date}"
+  elif end_story_date:
+    act_time_desc = end_story_date
+  else:
+    act_time_desc = "（生ログ本文の『・日時：』表記から読み取ること）"
 
+  candidates = find_mentioned_characters(characters, search_blob)
   char_by_id = {c["id"]: c for c in candidates}
   char_by_name = {c["name"].strip(): c for c in candidates}
+
+  # 読込OFFも含めた全登録済みキャラ名一覧（新規追加の重複防止用）
+  all_registered_names = [
+      str(c.get("name", "") or "").strip()
+      for c in characters
+      if str(c.get("name", "") or "").strip()
+  ]
 
   profiles_payload = []
   for c in candidates:
@@ -431,6 +511,7 @@ def update_characters_ai_memory_for_act(
         "name": c["name"].strip(),
         "core": sanitize_for_api(c.get("desc", "")).strip(),
         "current_memory": {
+            "last_updated_story_date": mem.get("updated_story_date") or "（未記録）",
             "impression": sanitize_for_api(mem["impression"]),
             "agenda": sanitize_for_api(mem["agenda"]),
             "anchors": [sanitize_for_api(a) for a in mem["anchors"]],
@@ -440,21 +521,37 @@ def update_characters_ai_memory_for_act(
   world_hint = sanitize_for_api(world_text.strip())[:1200] if world_text else ""
 
   prompt = f"""あなたは東方Project二次創作長編群像劇『真斉幻想禄』の裏方記録官です。
-第{act_num}幕のやり取りを踏まえ、登場・関与したキャラクターそれぞれの「内面メモリ（ai_memory）」を、本人の視点から率直かつ現実的に差分更新してください。
+第{act_num}幕のやり取りを踏まえ、(1) 登場・関与した既存キャラクターの「内面メモリ（ai_memory）」の差分更新、および (2) この幕で真斉と新たに対面した未登録キャラクターの自動枠作成を行ってください。
 
 【最重要ルール：迎合バイアスの徹底排除】
 1. **根拠のない好意・デレの禁止**：今回の幕のログに明確な裏付けがない「急な信頼」「勝手な好意・恋愛感情の補完」「安易な軟化」を固く禁じる。
 2. **割り切れない本音を歓迎**：親愛や興味だけでなく、**警戒・呆れ・面白がり・利用価値・気まずさ・借りがある居心地の悪さ・人外としての格の違いや達観・距離を置きたい気分**など、生きた他者としてのリアルな感情をそのまま言語化すること。
-3. **変化がなければ更新しない**：今回の幕で名前が出ただけ、あるいは心境・思惑・関係性に特筆すべき動きがなかったキャラクターは、絶対に `updates` 配列に含めないこと（現状維持）。
+3. **変化がなければ更新しない**：今回の幕で名前が出ただけ、あるいは心境・思惑・関係性に特筆すべき動きがなかった既存キャラクターは、絶対に `updates` 配列に含めないこと（現状維持）。
 4. **情報の非対称性の厳守**：そのキャラクター自身が今回の幕で実際に体験・目撃・伝聞したことだけを記録する。別場面の秘密や他人の心中を混ぜてはいけない。
-5. **忘却のデザイン**：`anchors` は最大{AI_MEMORY_MAX_ANCHORS}件まで。忘れられない出来事・貸し借り・未回収の約束があれば追加・更新し、上限を超える場合は古い些細な記憶を押し出して忘れさせること（何を覚えていて何を忘れるか自体がそのキャラらしさになる）。
-6. **文字量と文体**：各フィールドは簡潔で密度の高い日本語（キャラの内面に寄り添った三人称メモ）で書くこと。
-   - `impression`：今の真斉に対する率直な印象・距離感（60〜120文字目安）
-   - `agenda`：今ひそかに抱えている思惑・関心事・企み（60〜120文字目安）
-   - `anchors`：忘れられない出来事・貸し借り・未回収の約束（文字列の配列、最大{AI_MEMORY_MAX_ANCHORS}件、各30〜70文字目安）
+
+【記憶（anchors：最大{AI_MEMORY_MAX_ANCHORS}件）の自律成長・作中時間ベースの忘却と熟成】
+5. **幕数（ラリー数）ではなく「作中の経過日数・時間」を基準に判断すること**：
+   - 1幕がわずか30分しか進まないこともあるため、必ず各キャラの `last_updated_story_date` や記憶内の日時と、今回の幕の作中日時（{act_time_desc}）の差を見比べること。
+   - まだ数十分〜数時間しか経っていない出来事は鮮明なままなので、安易に忘れさせないこと。
+   - 一方で、作中で数日〜数週間以上が経過している場合や、約束がすでに回収された・熱が冷めた場合は、**上限{AI_MEMORY_MAX_ANCHORS}件に達していなくても、そのキャラの性格（飽きっぽい、面倒くさがり、執念深い、律儀、無意識的など）を加味して自発的に忘れて（削除して）よい**。
+6. **同系統の記憶は「熟成（統合）」させる**：
+   - 同じ系統の反復する交流（例：何度も重ねた稽古、繰り返された商談や茶会など）は、毎回1枠ずつ増やすのではなく、既存の記憶と編み直して**1行の重みある熟成記憶へ統合**してよい。
+   - 関係が浅い相手なら1〜3件のまま、濃い関わりを重ねた相手だけが自然と5〜{AI_MEMORY_MAX_ANCHORS}件の厚みへ育っていくのが理想であり、無理に枠を埋めないこと。
+
+【未登録の新規キャラクター自動枠作成（new_characters）】
+7. **厳格な追加条件（ノイズ厳禁）**：
+   - 以下の「登録済み全キャラクター一覧」に載っていない東方Project等の固有名詞キャラクターのうち、**今回の幕で実際に姿を現す・会話する・書状や夢で直接接触するなど、真斉と直接的な接点を持った人物のみ**を `new_characters` に追加すること。
+   - **会話や噂話の中に名前が出ただけの未対面キャラ、名無しの里人・モブ妖怪・使い魔は絶対に追加しないこと**。該当がなければ必ず空配列 `[]` にすること。
+   - `core_fact`（手動設定欄の初期テキスト）には**感情・好意・評価を一切書かず**、「種族・所属・立場・呼び方（分かれば）・初対面の客観事実」だけを1〜2文（40〜90文字目安）で簡潔に記すこと。初対面の率直な感情や思惑はすべて `impression` / `agenda` / `anchors` に入れること。
+
+【文字量と文体】
+- `impression`：今の真斉に対する率直な印象・距離感（60〜120文字目安）
+- `agenda`：今ひそかに抱えている思惑・関心事・企み（60〜120文字目安）
+- `anchors`：記憶・貸し借り・未回収の約束（文字列の配列、最大{AI_MEMORY_MAX_ANCHORS}件、各30〜80文字目安）
 
 【出力JSONスキーマ（これ以外のキーや説明文は出力しないこと）】
 {{
+  "act_end_story_date": "この幕の終了時点の作中日時（例：如月八日 10:15）",
   "updates": [
     {{
       "id": "候補キャラクターのid",
@@ -463,14 +560,28 @@ def update_characters_ai_memory_for_act(
       "agenda": "...",
       "anchors": ["...", "..."]
     }}
+  ],
+  "new_characters": [
+    {{
+      "name": "新規キャラクターの正式名称",
+      "core_fact": "種族・所属・立場・呼び方など最小限の客観事実のみ",
+      "impression": "...",
+      "agenda": "...",
+      "anchors": ["..."]
+    }}
   ]
 }}
-※更新すべきキャラが0人の場合は {{"updates": []}} を返すこと。
+
+【今回の幕の作中日時レンジ】
+{act_time_desc}
 
 【世界観の前提（抜粋）】
 {world_hint}
 
-【今回評価する候補キャラクターと現在のメモリ】
+【登録済み全キャラクター一覧（重複追加厳禁）】
+{json.dumps(all_registered_names, ensure_ascii=False)}
+
+【今回評価する既存候補キャラクターと現在のメモリ】
 {json.dumps(profiles_payload, ensure_ascii=False, indent=2)}
 
 【第{act_num}幕の要約】
@@ -486,20 +597,52 @@ def update_characters_ai_memory_for_act(
   if err or not parsed:
     return 0, cost_jpy, err
 
-  updates = parsed.get("updates", [])
-  if not isinstance(updates, list):
-    return 0, cost_jpy, None
+  resolved_story_date = (
+      str(parsed.get("act_end_story_date", "") or "").strip() or end_story_date
+  )
 
   updated_count = 0
-  for item in updates:
-    if not isinstance(item, dict):
-      continue
-    cid = str(item.get("id", "") or "").strip()
-    cname = str(item.get("name", "") or "").strip()
-    target_char = char_by_id.get(cid) or char_by_name.get(cname)
-    if not target_char:
-      continue
-    if apply_ai_memory_to_character(target_char, item, act_num):
+
+  # 1. 既存キャラクターの差分更新
+  updates = parsed.get("updates", [])
+  if isinstance(updates, list):
+    for item in updates:
+      if not isinstance(item, dict):
+        continue
+      cid = str(item.get("id", "") or "").strip()
+      cname = str(item.get("name", "") or "").strip()
+      target_char = char_by_id.get(cid) or char_by_name.get(cname)
+      if not target_char:
+        continue
+      if apply_ai_memory_to_character(
+          target_char, item, act_num, story_date=resolved_story_date
+      ):
+        updated_count += 1
+
+  # 2. 未登録の新規対面キャラクターの自動枠作成（重複・暴走を二重ガード）
+  new_chars = parsed.get("new_characters", [])
+  if isinstance(new_chars, list):
+    for item in new_chars[:5]:
+      if not isinstance(item, dict):
+        continue
+      new_name = str(item.get("name", "") or "").strip()
+      if is_duplicate_character_name(new_name, characters):
+        continue
+      core_fact = str(item.get("core_fact", "") or "").strip()
+      mem = normalize_ai_memory(item)
+      mem["updated_act"] = int(act_num)
+      mem["updated_story_date"] = resolved_story_date
+      if not has_ai_memory_content(mem):
+        continue
+      new_entry = normalize_character({
+          "id": uuid.uuid4().hex[:8],
+          "name": new_name,
+          "desc": core_fact,
+          "active": True,
+          "ai_memory": mem,
+          "ai_memory_history": [],
+      })
+      characters.append(new_entry)
       updated_count += 1
 
   return updated_count, cost_jpy, None
@@ -528,12 +671,14 @@ def build_bootstrap_shared_prefix(summaries, world_text, current_act):
 5. **形式と文字量**：
    - `impression`：今の真斉に対する率直な印象・距離感（60〜120文字目安）
    - `agenda`：今ひそかに抱えている思惑・関心事・企み（60〜120文字目安）
-   - `anchors`：忘れられない出来事・貸し借り・未回収の約束（文字列配列、最大{AI_MEMORY_MAX_ANCHORS}件、各30〜70文字目安。接点がまだ浅ければ1〜2件でも可）
+   - `anchors`：忘れられない出来事・貸し借り・未回収の約束（文字列配列、最大{AI_MEMORY_MAX_ANCHORS}件、各30〜80文字目安。関係の深さに応じて1〜6件程度に自然に収め、無理に枠を埋めない）
+   - `updated_story_date`：そのキャラが最後に登場・関与した作中日時（分かれば例：如月七日 16:00、不明なら空文字）
 
 【出力JSONスキーマ（これ以外のキーや説明文は出力しないこと）】
 {{
   "id": "対象キャラクターのid",
   "name": "キャラクター名",
+  "updated_story_date": "作中日時",
   "impression": "...",
   "agenda": "...",
   "anchors": ["...", "..."]
@@ -587,8 +732,11 @@ def bootstrap_single_character_ai_memory(
   if err or not parsed:
     return None, cost_jpy, err
 
-  # 万が一 {"memories": [...]} のラップで返った場合も吸収
-  if "memories" in parsed and isinstance(parsed["memories"], list) and parsed["memories"]:
+  if (
+      "memories" in parsed
+      and isinstance(parsed["memories"], list)
+      and parsed["memories"]
+  ):
     parsed = parsed["memories"][0]
 
   mem = normalize_ai_memory(parsed)
@@ -604,8 +752,11 @@ def render_character_ai_memory_box(char_obj, sync_and_save_fn):
   mem = normalize_ai_memory(char_obj.get("ai_memory"))
   hist = normalize_ai_memory_history(char_obj.get("ai_memory_history"))
   has_mem = has_ai_memory_content(mem)
+  date_suffix = (
+      f"・{mem['updated_story_date']}" if mem.get("updated_story_date") else ""
+  )
   status_badge = (
-      f"蓄積あり（最終更新: 第{mem['updated_act']}幕 / 履歴{len(hist)}件）"
+      f"蓄積あり（最終更新: 第{mem['updated_act']}幕{date_suffix} / 記憶{len(mem['anchors'])}枠 / 履歴{len(hist)}件）"
       if has_mem
       else "未生成（次の幕締め、または下の初回生成ツールで自動構築）"
   )
@@ -634,7 +785,9 @@ def render_character_ai_memory_box(char_obj, sync_and_save_fn):
         )
         if mem["anchors"]:
           anchors_md = "\n".join([f"- {a}" for a in mem["anchors"]])
-          st.markdown(f"**忘れられない記憶・貸し借り**\n{anchors_md}")
+          st.markdown(
+              f"**忘れられない記憶・貸し借り（{len(mem['anchors'])}/{AI_MEMORY_MAX_ANCHORS}枠）**\n{anchors_md}"
+          )
         else:
           st.markdown("**忘れられない記憶・貸し借り**\n- （なし）")
       else:
@@ -684,7 +837,6 @@ def _prepare_char_specific_logs(
     max_acts_per_char,
 ):
   """対象キャラごとに登場幕を自動探索し、必要な幕の生ログをまとめてDB取得する"""
-  # 進行中の現在幕も探索対象に含める
   curr_map, curr_err = fetch_act_logs_fn([current_act])
   if curr_err:
     return None, None, curr_err
@@ -692,7 +844,6 @@ def _prepare_char_specific_logs(
 
   ranked_by_cid = {}
   acts_to_fetch = set()
-  # 生ログ欠損時の自動繰り上げも考慮し、各キャラ上位 max_acts_per_char + 2 幕まで候補を事前取得
   prefetch_cap = max(0, int(max_acts_per_char)) + 2
   for c in target_chars:
     ranked = rank_relevant_acts_for_character(
@@ -727,6 +878,12 @@ def render_bootstrap_tool(
   mem_filled_cnt = sum(
       1 for c in characters if has_ai_memory_content(c.get("ai_memory"))
   )
+
+  # 直前の一括生成完了通知が残っていればrerun後でも確実に表示する
+  last_notice = st.session_state.pop("bootstrap_last_notice", None)
+  if last_notice:
+    st.success(last_notice)
+
   with st.expander(
       f"🧪 AI自律メモリ 初回生成・検品ツール（キャラ別登場幕 自動参照 / 生成済み: {mem_filled_cnt}/{total_char_count}人）",
       expanded=False,
@@ -857,13 +1014,18 @@ def render_bootstrap_tool(
           for cid, mem in prev_data["results"].items():
             if cid in char_lookup:
               if apply_ai_memory_to_character(
-                  char_lookup[cid], mem, prev_data["act"]
+                  char_lookup[cid],
+                  mem,
+                  prev_data["act"],
+                  story_date=mem.get("updated_story_date", ""),
               ):
                 applied_n += 1
           ok_ap, err_ap = sync_and_save_fn()
           if ok_ap:
             st.session_state.bootstrap_preview_results = None
-            st.toast(f"✨ {applied_n}人のAI内面メモリを反映＆保存しました！")
+            st.session_state.bootstrap_last_notice = (
+                f"✨ {applied_n}人のAI内面メモリを反映＆保存しました！"
+            )
             st.rerun()
           else:
             st.error(f"⚠️ 保存に失敗しました: {err_ap}")
@@ -948,7 +1110,10 @@ def render_bootstrap_tool(
           else:
             if c_obj["id"] in char_lookup:
               if apply_ai_memory_to_character(
-                  char_lookup[c_obj["id"]], mem, current_act
+                  char_lookup[c_obj["id"]],
+                  mem,
+                  current_act,
+                  story_date=mem.get("updated_story_date", ""),
               ):
                 applied_total += 1
 
@@ -961,9 +1126,8 @@ def render_bootstrap_tool(
               f"（目安コスト: 約 {total_cost:.2f} 円）"
           )
           if failed_chars:
-            st.warning(f"{msg} ※一部失敗: {', '.join(failed_chars[:3])}")
-          else:
-            st.toast(msg)
+            msg += f" ※一部失敗: {', '.join(failed_chars[:3])}"
+          st.session_state.bootstrap_last_notice = msg
           st.rerun()
         else:
           st.error(f"⚠️ 生成は完了しましたがDB保存に失敗しました: {err_all}")
