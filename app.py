@@ -12,6 +12,7 @@ from ai_memory import (
     has_ai_memory_content,
     normalize_ai_memory,
     normalize_character,
+    normalize_shared_facts,
     render_bootstrap_tool,
     render_character_ai_memory_box,
     update_characters_ai_memory_for_act,
@@ -813,6 +814,9 @@ def build_settings_txt(world_text, characters):
   if active_chars:
     for c in active_chars:
       lines.append(f"・{c['name'].strip()}：{c.get('desc', '').strip()}")
+      s_facts = normalize_shared_facts(c.get("shared_facts"))
+      if s_facts:
+        lines.append(f"  └ 共有事実・約束：{' / '.join(s_facts)}")
   else:
     lines.append("（なし）")
 
@@ -823,6 +827,9 @@ def build_settings_txt(world_text, characters):
     )
     for c in inactive_chars:
       lines.append(f"・{c['name'].strip()}：{c.get('desc', '').strip()}")
+      s_facts = normalize_shared_facts(c.get("shared_facts"))
+      if s_facts:
+        lines.append(f"  └ 共有事実・約束：{' / '.join(s_facts)}")
 
   return "\n".join(lines).strip() + "\n"
 
@@ -1104,6 +1111,10 @@ def sync_and_save_settings():
       c["active"] = st.session_state[f"cact_{cid}"]
     if f"cdesc_{cid}" in st.session_state:
       c["desc"] = st.session_state[f"cdesc_{cid}"]
+    if f"cfacts_{cid}" in st.session_state:
+      c["shared_facts"] = normalize_shared_facts(
+          st.session_state[f"cfacts_{cid}"]
+      )
 
   return save_main_row(
       st.session_state.summaries,
@@ -1126,6 +1137,9 @@ def build_prompt_memo_text(world_text, characters, include_ai_memory=True):
       name = c["name"].strip()
       desc = str(c.get("desc", "") or "").strip()
       block_lines = [f"・{name}：{desc}" if desc else f"・{name}"]
+      s_facts = normalize_shared_facts(c.get("shared_facts"))
+      if s_facts:
+        block_lines.append(f"  └ 共有事実・約束：{' / '.join(s_facts)}")
       if include_ai_memory:
         mem = normalize_ai_memory(c.get("ai_memory"))
         if has_ai_memory_content(mem):
@@ -2133,9 +2147,11 @@ if nav_mode == "📌 世界観・キャラ設定":
   q_lower = search_query.strip().lower()
 
   for idx, char in enumerate(chars_list):
+    facts_joined = " ".join(normalize_shared_facts(char.get("shared_facts")))
     if q_lower and (
         q_lower not in char["name"].lower()
         and q_lower not in char["desc"].lower()
+        and q_lower not in facts_joined.lower()
     ):
       continue
 
@@ -2181,6 +2197,24 @@ if nav_mode == "📌 世界観・キャラ設定":
             label_visibility="collapsed",
         )
         chars_list[idx]["desc"] = updated_desc
+
+        curr_facts = normalize_shared_facts(char.get("shared_facts"))
+        facts_text_val = "\n".join(curr_facts)
+        facts_height = max(90, min(260, (len(curr_facts) + 2) * 28))
+        st.caption(
+            f"📋 共有の客観事実・約束メモ（ネタバレなし・1行1件・自動更新＆手動編集OK / 現在 {len(curr_facts)}件）"
+        )
+        updated_facts_text = st.text_area(
+            "共有の客観事実・約束メモ",
+            value=facts_text_val,
+            height=facts_height,
+            key=f"cfacts_{cid}",
+            label_visibility="collapsed",
+            placeholder="例：にとりと共に魔導具『ストラト・アーク』を製作した（1行1件で記入・幕締めでも自動更新されます）",
+        )
+        chars_list[idx]["shared_facts"] = normalize_shared_facts(
+            updated_facts_text
+        )
 
         render_character_ai_memory_box(chars_list[idx], sync_and_save_settings)
 
