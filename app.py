@@ -57,6 +57,8 @@ STORAGE_VERSION_SPLIT = 2
 WINDOW_ROUNDS = 10  # 10往復（20メッセージ）を一幕として管理
 USD_JPY = 158.58  # 現在の為替レート
 EMPTY_ACTION_PLACEHOLDER = "（そのまま現在の状況や行為をさらに一歩進める）"
+AI_MEMORY_MAX_ANCHORS = 4
+AI_MEMORY_MAX_HISTORY = 5
 
 SYSTEM_INSTRUCTION = """
 あなたは幻想郷を舞台とした東方Project二次創作・長編群像劇ノベルの共同執筆者（ゲームマスター）です。
@@ -85,6 +87,7 @@ SYSTEM_INSTRUCTION = """
 - 設定メモや過去の要約に「〇〇にしか認識できない」「〇〇としか共有していない秘密」等と記載された情報は、それを知らないキャラクターの思考・台詞・推測に絶対に出さないこと。
 - たとえどれほど知性の高い大魔女・神・大妖怪であっても、劇中で正当な開示や目撃の過程を経ない限り、他者の秘密を「洞察力で見抜いた」「魔力視で察した」ことにしたり、遠回しに匂わせたりする展開は固く禁じる。
 - 各キャラクターは「劇中で自分が実際に知り得た情報」だけを使って思考と会話を組み立てること。
+- 設定メモ内の各キャラクターに『現在の印象・距離感』『秘めた思惑・関心』『記憶・貸し借り』が付記されている場合、それらは本人の内面にのみ存在する自律的な記憶・本音である。本人の台詞・間合い・行動・思惑の裏付けとして自然に滲ませること。ただし、他キャラクターの『秘めた思惑・関心』は絶対に別のキャラクターに察知させず、メタ知識の遮断を徹底すること。
 
 【ターンの締め方：ゲーム的な二択・進行伺いの禁止（重要）】
 - 出力の末尾で「〜しますか？ それとも〜しますか？」「あなたの好きな方でいいわよ」「次はどうする？」といった、プレイヤーへ行動を委ねる二択提示や進行伺いの質問で締めることを原則禁止する。
@@ -953,17 +956,130 @@ def save_act_row(act_num, act_messages):
   return False, last_err
 
 
+def make_empty_ai_memory():
+  return {
+      "impression": "",
+      "agenda": "",
+      "anchors": [],
+      "updated_act": 0,
+  }
+
+
+def normalize_ai_memory(mem):
+  if not isinstance(mem, dict):
+    return make_empty_ai_memory()
+  raw_anchors = mem.get("anchors", [])
+  if isinstance(raw_anchors, str):
+    raw_anchors = [s.strip() for s in re.split(r"[\n/／]+", raw_anchors) if s.strip()]
+  elif not isinstance(raw_anchors, list):
+    raw_anchors = []
+  clean_anchors = [str(a).strip() for a in raw_anchors if str(a).strip()][:AI_MEMORY_MAX_ANCHORS]
+  try:
+    updated_act = int(mem.get("updated_act", 0) or 0)
+  except (TypeError, ValueError):
+    updated_act = 0
+  return {
+      "impression": str(mem.get("impression", "") or "").strip(),
+      "agenda": str(mem.get("agenda", "") or "").strip(),
+      "anchors": clean_anchors,
+      "updated_act": updated_act,
+  }
+
+
+def has_ai_memory_content(mem):
+  norm = normalize_ai_memory(mem)
+  return bool(norm["impression"] or norm["agenda"] or norm["anchors"])
+
+
+def normalize_ai_memory_history(hist):
+  if not isinstance(hist, list):
+    return []
+  cleaned = []
+  for item in hist:
+    if isinstance(item, dict):
+      snap = normalize_ai_memory(item)
+      if has_ai_memory_content(snap):
+        cleaned.append(snap)
+  return cleaned[-AI_MEMORY_MAX_HISTORY:]
+
+
+def normalize_character(c):
+  if not isinstance(c, dict):
+    return {
+        "id": uuid.uuid4().hex[:8],
+        "name": "",
+        "desc": "",
+        "active": True,
+        "ai_memory": make_empty_ai_memory(),
+        "ai_memory_history": [],
+    }
+  return {
+      "id": c.get("id") or uuid.uuid4().hex[:8],
+      "name": str(c.get("name", "") or "").strip(),
+      "desc": str(c.get("desc", "") or "").strip(),
+      "active": bool(c.get("active", True)),
+      "ai_memory": normalize_ai_memory(c.get("ai_memory")),
+      "ai_memory_history": normalize_ai_memory_history(
+          c.get("ai_memory_history")
+      ),
+  }
+
+
+def apply_ai_memory_to_character(char_obj, new_mem_dict, act_num):
+  """更新前のai_memoryをスナップショット退避してから安全に上書きする"""
+  current_mem = normalize_ai_memory(char_obj.get("ai_memory"))
+  incoming = normalize_ai_memory(new_mem_dict)
+  incoming["updated_act"] = int(act_num)
+
+  if not has_ai_memory_content(incoming):
+    return False
+
+  # 実質変化がない場合は履歴を汚さない
+  if (
+      current_mem["impression"] == incoming["impression"]
+      and current_mem["agenda"] == incoming["agenda"]
+      and current_mem["anchors"] == incoming["anchors"]
+  ):
+    return False
+
+  history = normalize_ai_memory_history(char_obj.get("ai_memory_history"))
+  if has_ai_memory_content(current_mem):
+    history.append(current_mem)
+    history = history[-AI_MEMORY_MAX_HISTORY:]
+
+  char_obj["ai_memory"] = incoming
+  char_obj["ai_memory_history"] = history
+  return True
+
+
+def rollback_character_ai_memory(char_obj):
+  """スナップショット履歴から1つ前のai_memoryへ巻き戻す"""
+  history = normalize_ai_memory_history(char_obj.get("ai_memory_history"))
+  if not history:
+    return False
+  prev_mem = history.pop()
+  char_obj["ai_memory"] = prev_mem
+  char_obj["ai_memory_history"] = history
+  return True
+
+
+def clear_character_ai_memory(char_obj):
+  """現在のai_memoryを履歴に退避した上で白紙に戻す"""
+  current_mem = normalize_ai_memory(char_obj.get("ai_memory"))
+  history = normalize_ai_memory_history(char_obj.get("ai_memory_history"))
+  if has_ai_memory_content(current_mem):
+    history.append(current_mem)
+    history = history[-AI_MEMORY_MAX_HISTORY:]
+  char_obj["ai_memory"] = make_empty_ai_memory()
+  char_obj["ai_memory_history"] = history
+
+
 def build_memo_entry(world_text, characters):
-  clean_chars = [
-      {
-          "id": c.get("id", uuid.uuid4().hex[:8]),
-          "name": c["name"].strip(),
-          "desc": c["desc"].strip(),
-          "active": c.get("active", True),
-      }
-      for c in characters
-      if c.get("name", "").strip()
-  ]
+  clean_chars = []
+  for c in characters:
+    norm = normalize_character(c)
+    if norm["name"]:
+      clean_chars.append(norm)
   if world_text.strip() or clean_chars:
     payload = json.dumps(
         {"world": world_text.strip(), "characters": clean_chars},
@@ -1452,12 +1568,14 @@ def parse_legacy_memo(raw_text):
     stripped = line.strip()
     m = char_pattern.match(stripped)
     if m:
-      characters.append({
-          "id": uuid.uuid4().hex[:8],
-          "name": m.group(1).strip(),
-          "desc": m.group(2).strip(),
-          "active": True,
-      })
+      characters.append(
+          normalize_character({
+              "id": uuid.uuid4().hex[:8],
+              "name": m.group(1).strip(),
+              "desc": m.group(2).strip(),
+              "active": True,
+          })
+      )
     else:
       world_lines.append(line)
 
@@ -1479,12 +1597,8 @@ def get_structured_memo(messages):
   try:
     data = json.loads(raw_content)
     if isinstance(data, dict) and ("world" in data or "characters" in data):
-      chars = data.get("characters", [])
-      for c in chars:
-        if "id" not in c:
-          c["id"] = uuid.uuid4().hex[:8]
-        if "active" not in c:
-          c["active"] = True
+      raw_chars = data.get("characters", [])
+      chars = [normalize_character(c) for c in raw_chars if isinstance(c, dict)]
       return data.get("world", ""), chars
   except Exception:
     pass
@@ -1524,8 +1638,8 @@ def sync_and_save_settings():
   )
 
 
-def build_prompt_memo_text(world_text, characters):
-  """AIに送信する形式に組み立てる"""
+def build_prompt_memo_text(world_text, characters, include_ai_memory=True):
+  """AIに送信する形式に組み立てる（手動の芯＋AI自律内面メモリの2層構造）"""
   parts = []
   if world_text.strip():
     parts.append(world_text.strip())
@@ -1533,8 +1647,24 @@ def build_prompt_memo_text(world_text, characters):
       c for c in characters if c.get("active", True) and c.get("name", "").strip()
   ]
   if active_chars:
-    char_lines = [f"・{c['name'].strip()}：{c['desc'].strip()}" for c in active_chars]
-    parts.append("\n".join(char_lines))
+    char_blocks = []
+    for c in active_chars:
+      name = c["name"].strip()
+      desc = str(c.get("desc", "") or "").strip()
+      block_lines = [f"・{name}：{desc}" if desc else f"・{name}"]
+      if include_ai_memory:
+        mem = normalize_ai_memory(c.get("ai_memory"))
+        if has_ai_memory_content(mem):
+          if mem["impression"]:
+            block_lines.append(f"  └ 現在の印象・距離感：{mem['impression']}")
+          if mem["agenda"]:
+            block_lines.append(f"  └ 秘めた思惑・関心：{mem['agenda']}")
+          if mem["anchors"]:
+            block_lines.append(
+                f"  └ 記憶・貸し借り：{' / '.join(mem['anchors'])}"
+            )
+      char_blocks.append("\n".join(block_lines))
+    parts.append("\n".join(char_blocks))
   return "\n\n".join(parts)
 
 
@@ -1605,6 +1735,325 @@ def summarize_old_context(raw_messages):
     except Exception:
       pass
   return "【激動の一幕】\n濃密な語らいと新たな展開を経て、物語は次の局面へと進んだ。", 0.0
+
+
+# ==============================================================================
+# 3.5. AI自律内面メモリ（幕締め差分更新 ＆ 初回ハイブリッド一括生成）
+# ==============================================================================
+def extract_json_object(raw_text):
+  """LLM出力テキストから最初のJSONオブジェクトを堅牢にパースする"""
+  if not raw_text:
+    return None
+  cleaned = raw_text.strip()
+  cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+  cleaned = re.sub(r"\s*```$", "", cleaned)
+  try:
+    obj = json.loads(cleaned)
+    return obj if isinstance(obj, dict) else None
+  except Exception:
+    pass
+  start = cleaned.find("{")
+  end = cleaned.rfind("}")
+  if start != -1 and end > start:
+    try:
+      obj = json.loads(cleaned[start : end + 1])
+      return obj if isinstance(obj, dict) else None
+    except Exception:
+      pass
+  return None
+
+
+def find_mentioned_characters(characters, text_blob):
+  """今回の幕のログや要約に登場・言及された登録済み（読込ON）キャラクターを抽出する（東方キャラのフルネーム・略称対応）"""
+  if not text_blob:
+    return []
+  matched = []
+  for c in characters:
+    if not c.get("active", True):
+      continue
+    name = str(c.get("name", "") or "").strip()
+    if not name:
+      continue
+    if name in text_blob:
+      matched.append(c)
+      continue
+
+    # 1. 記号区切りパーツ（例：レミリア・スカーレット -> レミリア / スカーレット）
+    tokens = set()
+    for seg in re.split(r"[・\s　（）()【】]+", name):
+      seg = seg.strip()
+      if len(seg) >= 2:
+        tokens.add(seg)
+      # 2. 文字種境界分割（例：古明地さとり -> 古明地 / さとり、鈴仙 -> 鈴仙）
+      for chunk in re.findall(r"[一-龥々]+|[ァ-ヶー]+|[ぁ-ん]+", seg):
+        if len(chunk) >= 2:
+          tokens.add(chunk)
+        # 3. 4文字以上の漢字フルネームは先頭2字・末尾2字・末尾3字も照合（例：霧雨魔理沙、博麗霊夢、西行寺幽々子）
+        if re.fullmatch(r"[一-龥々]{4,}", chunk):
+          tokens.add(chunk[:2])
+          tokens.add(chunk[-2:])
+          if len(chunk) >= 5:
+            tokens.add(chunk[-3:])
+        # 4. 3文字の漢字名（例：八雲紫、射命丸文など）は先頭2字＋末尾1字の発言・心理パターンで照合
+        if re.fullmatch(r"[一-龥々]{3}", chunk):
+          tokens.add(chunk[:2])
+
+    hit = any(tok in text_blob for tok in tokens)
+    if not hit and re.fullmatch(r"[一-龥々]{3,5}", name):
+      # 1文字名キャラ（紫、藍、文、橙など）の台詞・心理描写パターン（誤爆防止のため括弧付きのみ）
+      last_ch = name[-1]
+      if any(f"{last_ch}{mark}" in text_blob for mark in ("「", "（", "(")):
+        hit = True
+
+    if hit:
+      matched.append(c)
+  return matched
+
+
+def _call_helium_json(prompt, thinking_level="medium"):
+  """gemini-heliumでJSON応答を取得し、(parsed_dict, cost_jpy, error_str) を返す"""
+  try:
+    resp = gemini_client.models.generate_content(
+        model="gemini-helium",
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            safety_settings=CUSTOM_SAFETY_SETTINGS,
+            thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
+            response_mime_type="application/json",
+        ),
+    )
+    cost_jpy, _, _, _, _ = calc_usage_cost(
+        getattr(resp, "usage_metadata", None), "gemini-helium"
+    )
+    raw_text = resp.text.strip() if getattr(resp, "text", None) else ""
+    if not raw_text or is_refusal_response(raw_text):
+      return None, cost_jpy, "AI応答が空または辞退されました"
+    parsed = extract_json_object(raw_text)
+    if parsed is None:
+      return None, cost_jpy, "JSON形式の解析に失敗しました"
+    return parsed, cost_jpy, None
+  except Exception as e:
+    return None, 0.0, f"{type(e).__name__}: {str(e)[:160]}"
+
+
+def update_characters_ai_memory_for_act(
+    act_num, raw_messages, act_summary, characters, world_text=""
+):
+  """幕締め時に裏で登場キャラのai_memoryを差分更新する（失敗しても物語進行を止めない）"""
+  conversation_text = "\n".join(
+      [f"{m.get('role', '')}: {sanitize_for_api(m.get('content', ''))}" for m in raw_messages]
+  )
+  safe_summary = sanitize_for_api(act_summary or "")
+  search_blob = f"{safe_summary}\n{conversation_text}"
+
+  candidates = find_mentioned_characters(characters, search_blob)
+  if not candidates:
+    return 0, 0.0, None
+
+  char_by_id = {c["id"]: c for c in candidates}
+  char_by_name = {c["name"].strip(): c for c in candidates}
+
+  # 候補キャラの現在状態（基本設定＋現在のai_memory）を整理
+  profiles_payload = []
+  for c in candidates:
+    mem = normalize_ai_memory(c.get("ai_memory"))
+    profiles_payload.append({
+        "id": c["id"],
+        "name": c["name"].strip(),
+        "core": sanitize_for_api(c.get("desc", "")).strip(),
+        "current_memory": {
+            "impression": sanitize_for_api(mem["impression"]),
+            "agenda": sanitize_for_api(mem["agenda"]),
+            "anchors": [sanitize_for_api(a) for a in mem["anchors"]],
+        },
+    })
+
+  world_hint = sanitize_for_api(world_text.strip())[:1200] if world_text else ""
+
+  prompt = f"""あなたは東方Project二次創作長編群像劇『真斉幻想禄』の裏方記録官です。
+第{act_num}幕のやり取りを踏まえ、登場・関与したキャラクターそれぞれの「内面メモリ（ai_memory）」を、本人の視点から率直かつ現実的に差分更新してください。
+
+【最重要ルール：迎合バイアスの徹底排除】
+1. **根拠のない好意・デレの禁止**：今回の幕のログに明確な裏付けがない「急な信頼」「勝手な好意・恋愛感情の補完」「安易な軟化」を固く禁じる。
+2. **割り切れない本音を歓迎**：親愛や興味だけでなく、**警戒・呆れ・面白がり・利用価値・気まずさ・借りがある居心地の悪さ・人外としての格の違いや達観・距離を置きたい気分**など、生きた他者としてのリアルな感情をそのまま言語化すること。
+3. **変化がなければ更新しない**：今回の幕で名前が出ただけ、あるいは心境・思惑・関係性に特筆すべき動きがなかったキャラクターは、絶対に `updates` 配列に含めないこと（現状維持）。
+4. **情報の非対称性の厳守**：そのキャラクター自身が今回の幕で実際に体験・目撃・伝聞したことだけを記録する。別場面の秘密や他人の心中を混ぜてはいけない。
+5. **忘却のデザイン**：`anchors` は最大{AI_MEMORY_MAX_ANCHORS}件まで。忘れられない出来事・貸し借り・未回収の約束があれば追加・更新し、上限を超える場合は古い些細な記憶を押し出して忘れさせること（何を覚えていて何を忘れるか自体がそのキャラらしさになる）。
+6. **文字量と文体**：各フィールドは簡潔で密度の高い日本語（キャラの内面に寄り添った三人称メモ）で書くこと。
+   - `impression`：今の真斉に対する率直な印象・距離感（60〜120文字目安）
+   - `agenda`：今ひそかに抱えている思惑・関心事・企み（60〜120文字目安）
+   - `anchors`：忘れられない出来事・貸し借り・未回収の約束（文字列の配列、最大{AI_MEMORY_MAX_ANCHORS}件、各30〜70文字目安）
+
+【出力JSONスキーマ（これ以外のキーや説明文は出力しないこと）】
+{{
+  "updates": [
+    {{
+      "id": "候補キャラクターのid",
+      "name": "キャラクター名",
+      "impression": "...",
+      "agenda": "...",
+      "anchors": ["...", "..."]
+    }}
+  ]
+}}
+※更新すべきキャラが0人の場合は {{"updates": []}} を返すこと。
+
+【世界観の前提（抜粋）】
+{world_hint}
+
+【今回評価する候補キャラクターと現在のメモリ】
+{json.dumps(profiles_payload, ensure_ascii=False, indent=2)}
+
+【第{act_num}幕の要約】
+{safe_summary}
+
+【第{act_num}幕の生ログ】
+{conversation_text}
+"""
+
+  parsed, cost_jpy, err = _call_helium_json(prompt, thinking_level="medium")
+  if err or not parsed:
+    return 0, cost_jpy, err
+
+  updates = parsed.get("updates", [])
+  if not isinstance(updates, list):
+    return 0, cost_jpy, None
+
+  updated_count = 0
+  for item in updates:
+    if not isinstance(item, dict):
+      continue
+    cid = str(item.get("id", "") or "").strip()
+    cname = str(item.get("name", "") or "").strip()
+    target_char = char_by_id.get(cid) or char_by_name.get(cname)
+    if not target_char:
+      continue
+    if apply_ai_memory_to_character(target_char, item, act_num):
+      updated_count += 1
+
+  return updated_count, cost_jpy, None
+
+
+def collect_recent_acts_for_bootstrap(current_act, recent_acts_count=3):
+  """初回生成ハイブリッド用：直近N幕の生ログをテキスト化して返す"""
+  n = max(0, int(recent_acts_count))
+  if n == 0:
+    return "", None
+  start_act = max(1, current_act - n + 1)
+  target_acts = list(range(start_act, current_act + 1))
+
+  if st.session_state.storage_mode == "split":
+    missing = [a for a in target_acts if a not in st.session_state.act_cache]
+    if missing:
+      fetched, err = fetch_acts_batch(missing)
+      if err:
+        return "", err
+      for a_num, msgs in fetched.items():
+        st.session_state.act_cache[a_num] = msgs
+
+  blocks = []
+  for a_num in target_acts:
+    msgs = get_act_messages(a_num, auto_fetch=False)
+    story_msgs = [m for m in msgs if m.get("role") in ("user", "assistant")]
+    if not story_msgs:
+      continue
+    lines = [f"=== 第{a_num}幕 生ログ ==="]
+    for m in story_msgs:
+      role_label = "真斉" if m.get("role") == "user" else "物語"
+      lines.append(f"{role_label}: {sanitize_for_api(m.get('content', '')).strip()}")
+    blocks.append("\n".join(lines))
+
+  return "\n\n".join(blocks), None
+
+
+def bootstrap_characters_ai_memory_batch(
+    target_chars,
+    summaries,
+    recent_logs_text,
+    world_text,
+    current_act,
+):
+  """ハイブリッド方式（全幕要約＋直近生ログ＋参考用desc）で対象キャラ群の初回ai_memoryを生成する"""
+  if not target_chars:
+    return {}, 0.0, None
+
+  summaries_lines = []
+  for idx, s in enumerate(summaries, start=1):
+    summaries_lines.append(f"[第{idx}幕]\n{sanitize_for_api(s).strip()}")
+  all_summaries_text = "\n---\n".join(summaries_lines) if summaries_lines else "（要約はまだありません）"
+
+  char_specs = [
+      {
+          "id": c["id"],
+          "name": c["name"].strip(),
+          "reference_manual_note": sanitize_for_api(c.get("desc", "")).strip(),
+      }
+      for c in target_chars
+  ]
+  world_hint = sanitize_for_api(world_text.strip())[:1800] if world_text else ""
+
+  prompt = f"""あなたは東方Project二次創作長編群像劇『真斉幻想禄』の裏方記録官です。
+これまでの歴史（全幕の要約）と直近の空気感（直近幕の生ログ）をもとに、指定キャラクターそれぞれの「現在の内面メモリ（ai_memory）」を初回構築してください。
+
+【最重要ルール：バイアス除去とハイブリッド統合】
+1. **手動メモの感情記述を鵜呑みにしない**：`reference_manual_note` は従来の人間側メモであり、書き手の願望やバイアスが混じっている可能性がある。種族・陣営・基本性格や客観的事実の参考にはしてよいが、**『真斉への感情・距離感・思惑』は必ず全幕要約と直近生ログの実際のやり取りを最優先して、キャラクター本人の視点から再構築すること**。
+2. **迎合バイアスの禁止**：安易に「真斉を信頼している」「好意を抱いている」と美化しない。警戒・呆れ・面白がり・利用価値・気まずさ・人外としての余裕や格の違い・無関心など、割り切れない本音をリアルに書くこと。
+3. **直近の温度感を重視**：数十幕前の古い距離感ではなく、「現在の最新時点（第{current_act}幕）」での距離感と今の関心事・企みを中心に据えること。最近出番がないキャラは「最後に接点があった時の印象と、離れている間の距離感」として自然に記録すること。
+4. **情報の非対称性の厳守**：そのキャラ本人が劇中で実際に体験・見聞・伝聞したことだけを記録し、他者の秘密を混ぜないこと。
+5. **形式と文字量**：
+   - `impression`：今の真斉に対する率直な印象・距離感（60〜120文字目安）
+   - `agenda`：今ひそかに抱えている思惑・関心事・企み（60〜120文字目安）
+   - `anchors`：忘れられない出来事・貸し借り・未回収の約束（文字列配列、最大{AI_MEMORY_MAX_ANCHORS}件、各30〜70文字目安。接点がまだ浅ければ1〜2件でも可）
+
+【出力JSONスキーマ（これ以外のキーや説明文は出力しないこと）】
+{{
+  "memories": [
+    {{
+      "id": "対象キャラクターのid",
+      "name": "キャラクター名",
+      "impression": "...",
+      "agenda": "...",
+      "anchors": ["...", "..."]
+    }}
+  ]
+}}
+
+【世界観の前提】
+{world_hint}
+
+【初回構築の対象キャラクター】
+{json.dumps(char_specs, ensure_ascii=False, indent=2)}
+
+【これまでの歴史（全幕の要約）】
+{all_summaries_text}
+
+【直近の空気感（直近幕の生ログ）】
+{recent_logs_text if recent_logs_text else "（直近の生ログなし）"}
+"""
+
+  parsed, cost_jpy, err = _call_helium_json(prompt, thinking_level="medium")
+  if err or not parsed:
+    return {}, cost_jpy, err
+
+  items = parsed.get("memories", [])
+  if not isinstance(items, list):
+    return {}, cost_jpy, "memories配列が見つかりませんでした"
+
+  by_id = {c["id"]: c for c in target_chars}
+  by_name = {c["name"].strip(): c for c in target_chars}
+  results = {}
+  for item in items:
+    if not isinstance(item, dict):
+      continue
+    cid = str(item.get("id", "") or "").strip()
+    cname = str(item.get("name", "") or "").strip()
+    matched = by_id.get(cid) or by_name.get(cname)
+    if matched:
+      mem = normalize_ai_memory(item)
+      mem["updated_act"] = int(current_act)
+      results[matched["id"]] = mem
+
+  return results, cost_jpy, None
 
 
 # 4. ページ描画とデータ読み込み
@@ -1788,6 +2237,12 @@ if "turns_since_vip_event" not in st.session_state:
   st.session_state.turns_since_vip_event = 8
 if "story_input_nonce" not in st.session_state:
   st.session_state.story_input_nonce = 0
+if "auto_update_ai_memory" not in st.session_state:
+  st.session_state.auto_update_ai_memory = True
+if "ai_memory_reveal_states" not in st.session_state:
+  st.session_state.ai_memory_reveal_states = {}
+if "bootstrap_preview_results" not in st.session_state:
+  st.session_state.bootstrap_preview_results = None
 
 current_act = len(st.session_state.summaries) + 1
 current_act_messages = get_act_messages(current_act, auto_fetch=True)
@@ -1994,6 +2449,18 @@ with st.sidebar:
           "ごく稀に賢者・大御所の品定め等をAIに囁きます（戦闘中や二人きりの親密シーンでは自動見送り・0%でオフ）。"
       ),
   )
+
+  # ★AI自律内面メモリの幕締め完全自動更新トグル（デフォルトON・ブラインド運用）
+  auto_update_ai_memory = st.toggle(
+      "🧠 AI自律内面を幕締めで自動更新",
+      value=st.session_state.get("auto_update_ai_memory", True),
+      key="auto_update_ai_memory_toggle",
+      help=(
+          "10往復ごとの幕締め時に、裏で登場キャラの『印象・思惑・記憶（ai_memory）』を自動更新します。"
+          "中身は設定画面で封印を解かない限り非表示（ネタバレ防止）になり、1幕中は固定されるためキャッシュ効率も維持されます。"
+      ),
+  )
+  st.session_state.auto_update_ai_memory = auto_update_ai_memory
 
   # ★AIに送る直近生ログの往復数スライダー（キャッシュ最大化のため初期値を 12 に設定）
   context_rounds = st.slider(
@@ -2455,12 +2922,14 @@ if nav_mode == "📌 世界観・キャラ設定":
       if st.form_submit_button("リストに追加", use_container_width=True):
         if new_c_name.strip():
           new_id = uuid.uuid4().hex[:8]
-          st.session_state.characters.append({
-              "id": new_id,
-              "name": new_c_name.strip(),
-              "desc": new_c_desc.strip(),
-              "active": True,
-          })
+          st.session_state.characters.append(
+              normalize_character({
+                  "id": new_id,
+                  "name": new_c_name.strip(),
+                  "desc": new_c_desc.strip(),
+                  "active": True,
+              })
+          )
           st.session_state.char_open_states[new_id] = True
           ok, err = sync_and_save_settings()
           if ok:
@@ -2511,6 +2980,7 @@ if nav_mode == "📌 世界観・キャラ設定":
       chars_list[idx]["active"] = updated_active
 
       if is_open:
+        st.caption("✍️ 手動の基本設定・ガードレール（種族・陣営・口調・解釈違い防止）")
         auto_height = max(130, min(380, (len(char["desc"]) // 28 + 2) * 26))
         updated_desc = st.text_area(
             "関係性・性格・陣営・設定",
@@ -2520,6 +2990,75 @@ if nav_mode == "📌 世界観・キャラ設定":
             label_visibility="collapsed",
         )
         chars_list[idx]["desc"] = updated_desc
+
+        mem = normalize_ai_memory(char.get("ai_memory"))
+        hist = normalize_ai_memory_history(char.get("ai_memory_history"))
+        has_mem = has_ai_memory_content(mem)
+        status_badge = (
+            f"蓄積あり（最終更新: 第{mem['updated_act']}幕 / 履歴{len(hist)}件）"
+            if has_mem
+            else "未生成（次の幕締め、または下の初回生成ツールで自動構築）"
+        )
+        with st.expander(
+            f"🔒 AI自律内面メモリ（ネタバレ防止・非公開） — {status_badge}",
+            expanded=False,
+        ):
+          reveal_key = f"reveal_ai_mem_{cid}"
+          is_revealed = st.checkbox(
+              "👁️ 封印を解いて中身を確認・緊急操作する（ネタバレ注意）",
+              value=st.session_state.ai_memory_reveal_states.get(cid, False),
+              key=reveal_key,
+          )
+          st.session_state.ai_memory_reveal_states[cid] = is_revealed
+
+          if not is_revealed:
+            st.caption(
+                "本物の他者として向き合うため、通常はここを閉じたままプレイするのがおすすめです。"
+                "挙動に違和感が出た時だけ封印を解いて確認・巻き戻しができます。"
+            )
+          else:
+            if has_mem:
+              st.markdown(
+                  f"**現在の印象・距離感**\n> {mem['impression'] or '（なし）'}\n\n"
+                  f"**秘めた思惑・関心**\n> {mem['agenda'] or '（なし）'}"
+              )
+              if mem["anchors"]:
+                anchors_md = "\n".join([f"- {a}" for a in mem["anchors"]])
+                st.markdown(f"**忘れられない記憶・貸し借り**\n{anchors_md}")
+              else:
+                st.markdown("**忘れられない記憶・貸し借り**\n- （なし）")
+            else:
+              st.info("まだAI自律内面メモリは生成されていません。")
+
+            act_c1, act_c2 = st.columns(2)
+            with act_c1:
+              if st.button(
+                  f"⏪ 1つ前へ巻き戻す（履歴: {len(hist)}件）",
+                  key=f"rb_aimem_{cid}",
+                  disabled=(len(hist) == 0),
+                  use_container_width=True,
+              ):
+                if rollback_character_ai_memory(chars_list[idx]):
+                  ok_rb, err_rb = sync_and_save_settings()
+                  if ok_rb:
+                    st.toast(f"⏪ {char['name']} のAI内面メモリを1つ前へ巻き戻しました")
+                    st.rerun()
+                  else:
+                    st.error(f"⚠️ 巻き戻しの保存に失敗しました: {err_rb}")
+            with act_c2:
+              if st.button(
+                  "🗑️ このキャラのAI内面を白紙に戻す",
+                  key=f"clr_aimem_{cid}",
+                  disabled=(not has_mem),
+                  use_container_width=True,
+              ):
+                clear_character_ai_memory(chars_list[idx])
+                ok_clr, err_clr = sync_and_save_settings()
+                if ok_clr:
+                  st.toast(f"🗑️ {char['name']} のAI内面メモリを白紙に戻しました（直前状態は履歴に退避済み）")
+                  st.rerun()
+                else:
+                  st.error(f"⚠️ クリアの保存に失敗しました: {err_clr}")
 
   st.markdown("---")
   if st.button(
@@ -2535,601 +3074,56 @@ if nav_mode == "📌 世界観・キャラ設定":
     else:
       st.error(f"⚠️ 保存失敗: {err}")
 
-elif st.session_state.selected_act is not None:
-  # ==========================================
-  # 過去幕・完結幕の回想画面（オンデマンド読込）
-  # ==========================================
-  act_idx = st.session_state.selected_act
-  target_act = act_idx + 1
-  col_t, col_b = st.columns([4, 1])
-  with col_t:
-    title_suffix = (
-        "（完結・最終出力）"
-        if st.session_state.just_finished_act
-        else "（回想中）"
-    )
-    st.title(f"📖 第 {target_act} 幕の記憶{title_suffix}")
-  with col_b:
-    if st.button(
-        f"✨ 第 {current_act} 幕へ",
-        key="back_to_present_main",
-        use_container_width=True,
-    ):
-      st.session_state.selected_act = None
-      st.session_state.just_finished_act = False
-      st.session_state.scroll_action = "top"
-      st.rerun()
-
-  reminiscence_messages = get_act_messages(target_act, auto_fetch=True)
-  if reminiscence_messages:
-    story_only_msgs = [
-        dict(m, act=m.get("act", target_act))
-        for m in reminiscence_messages
-        if m.get("role") in ("user", "assistant")
-    ]
-    if story_only_msgs:
-      act_dl_txt = format_raw_logs_txt(
-          story_only_msgs,
-          f"幻想郷 真斉幻想禄：第{target_act}幕 生ログ（{len(story_only_msgs) // 2}ラリー / {len(story_only_msgs)}メッセージ）",
-      )
-      st.download_button(
-          f"📥 この幕（第 {target_act} 幕）の生ログをテキスト保存 ({len(act_dl_txt):,}字)",
-          data=act_dl_txt.encode("utf-8"),
-          file_name=f"gensouroku_act{target_act}.txt",
-          mime="text/plain",
-          key=f"dl_reminiscence_act_{target_act}",
-      )
-    for msg in reminiscence_messages:
-      display_novel_entry(msg["role"], msg["content"])
-  else:
-    st.info(
-        f"💡 第 {target_act} 幕の生ログは、完全保存機能の導入前の幕のため保管されていません。左サイドバーの「要約本文」から当時の記録をお楽しみください。"
-    )
-
   st.markdown("---")
-  if st.session_state.just_finished_act:
-    st.success(f"第 {target_act} 幕の要約を記録しました")
-  if st.button(
-      f"第 {current_act} 幕（新しい幕）へ進む",
-      key="proceed_next_act_bottom",
-      type="primary",
-      use_container_width=True,
+  mem_filled_cnt = sum(
+      1
+      for c in st.session_state.characters
+      if has_ai_memory_content(c.get("ai_memory"))
+  )
+  with st.expander(
+      f"🧪 AI自律メモリ 初回生成・検品ツール（ハイブリッド方式 / 生成済み: {mem_filled_cnt}/{total_char_count}人）",
+      expanded=False,
   ):
-    st.session_state.selected_act = None
-    st.session_state.just_finished_act = False
-    st.session_state.scroll_action = "top"
-    st.rerun()
-
-else:
-  # ==========================================
-  # 最新の執筆画面
-  # ==========================================
-  st.title("幻想郷 真斉幻想禄")
-
-  for msg in current_act_messages:
-    display_novel_entry(msg["role"], msg["content"])
-
-  # ★改行可能＋送信ボタン独立の執筆フォーム（スマホの変換確定で誤送信されない）
-  with st.form(
-      key=f"story_input_form_{st.session_state.story_input_nonce}",
-      clear_on_submit=False,
-      enter_to_submit=False,
-      border=False,
-  ):
-    action_input = st.text_area(
-        "物語の続きを執筆",
-        placeholder="物語の続きを執筆...（改行OK／そのまま進める時は半角スペースを入れて送信）",
-        height=95,
-        label_visibility="collapsed",
-        key=f"story_textarea_{st.session_state.story_input_nonce}",
+    st.caption(
+        "これまでの『全幕の要約』＋『直近N幕の生ログ』＋『手動設定（参考資料・感情の鵜呑み禁止）』を使って、"
+        "現在の幻想郷の住人たちの本音を初回構築します。本番の一括生成は中身を見せないブラインド方式で保存されます。"
     )
-    submitted = st.form_submit_button("📤 送信", type="primary")
-
-  # 完全空欄のうっかりボタンタップは反応させない（半角スペース等が入っていれば進行）
-  if submitted and action_input == "":
-    st.toast("💡 入力が空です（そのまま進める時は半角スペースを1つ入れて送信）")
-  elif submitted and action_input != "":
-    # ★ズレ根絶：この時点ではまだメモリにもDBにも追記しない（表示のみ行う）
-    display_novel_entry("user", action_input)
-
-    # ★1. 世界観＋有効キャラクター設定の組み立て（サニタイズ適用）
-    raw_memo = build_prompt_memo_text(
-        st.session_state.world_text, st.session_state.characters
-    )
-    memo_block = (
-        f"【不変の基本設定・キャラクター関係性メモ】\n{sanitize_for_api(raw_memo)}"
-        if raw_memo
-        else ""
+    boot_recent_acts = st.slider(
+        "直近の生ログを参照する幕数",
+        min_value=0,
+        max_value=10,
+        value=3,
+        key="bootstrap_recent_acts_slider",
+        help="直近3〜5幕の生ログを添えることで、歴史の重みと最新の温度感を両立します。",
     )
 
-    # ★2. 要約アーカイブを3段階（全文 / 抜粋 / 古い幕の軽量化）で構築
-    total_summaries = len(st.session_state.summaries)
-    full_start = max(0, total_summaries - full_summary_acts)
-    excerpt_start = max(0, full_start - excerpt_summary_acts)
+    active_candidates = [
+        c
+        for c in st.session_state.characters
+        if c.get("active", True) and c.get("name", "").strip()
+    ]
+    cand_label_map = {f"{c['name']} ({c['id']})": c for c in active_candidates}
 
-    compressed_summaries = []
-    full_cnt = excerpt_cnt = title_cnt = skip_cnt = 0
-
-    for idx, s in enumerate(st.session_state.summaries):
-      sanitized_s = sanitize_for_api(s)
-      lines = [
-          line.strip()
-          for line in sanitized_s.strip().split("\n")
-          if line.strip()
-      ]
-      header = lines[0] if lines else "記録"
-      body_flat = "".join(lines[1:]) if len(lines) > 1 else ""
-      tail_text = body_flat[-70:] if len(body_flat) > 70 else body_flat
-
-      if full_summary_acts > 0 and idx >= full_start:
-        compressed_summaries.append(f"[過去の記録 第{idx+1}幕]\n{sanitized_s}")
-        full_cnt += 1
-      elif excerpt_summary_acts > 0 and idx >= excerpt_start:
-        compressed_summaries.append(
-            f"[第{idx+1}幕（抜粋）] {header} / …{tail_text}"
-        )
-        excerpt_cnt += 1
-      else:
-        if older_summary_mode == "見出しのみ（超軽量）":
-          compressed_summaries.append(f"[第{idx+1}幕] {header}")
-          title_cnt += 1
-        elif older_summary_mode == "送信しない（完全カット）":
-          skip_cnt += 1
-        else:
-          compressed_summaries.append(
-              f"[第{idx+1}幕（抜粋）] {header} / …{tail_text}"
-          )
-          excerpt_cnt += 1
-
-    summaries_context = "\n---\n".join(compressed_summaries)
-    archive_block = (
-        f"【過去の物語の要約・確定した歴史】\n{summaries_context}"
-        if summaries_context
-        else ""
-    )
-
-    # ★3. 不変ブロックを先頭に統合して完全固定化（Gemini / OpenAI / Muse すべてのキャッシュを最大化）
-    system_base_text = SYSTEM_INSTRUCTION.strip()
-    system_parts = [system_base_text]
-    if memo_block:
-      system_parts.append(memo_block)
-    if archive_block:
-      system_parts.append(archive_block)
-    full_system_instruction = "\n\n".join(system_parts)
-
-    prev_act_messages = (
-        get_act_messages(current_act - 1, auto_fetch=True)[-4:]
-        if current_act > 1
-        else []
-    )
-    curr_act_existing = get_act_messages(current_act, auto_fetch=False)
-    all_recent_candidates = prev_act_messages + curr_act_existing
-    sanitized_action = sanitize_for_api(action_input)
-
-    # ★裏ダイス抽選（完全シークレット：送信時の最新入力末尾にのみ一時付与・DB未保存）
-    secret_directive, secret_tier = roll_secret_encounter_directive(
-        secret_encounter_rate,
-        st.session_state.turns_since_secret_event,
-        st.session_state.turns_since_vip_event,
-        st.session_state.characters,
-        all_recent_candidates,
-    )
-
-    output_story = None
-    error_detail = None
-    primary_fail_reason = None
-    jpy_cost = 0.0
-    un_in_tok = cache_tok = th_tok = out_tok = 0
-    used_fallback = False
-    last_usage_raw = "usage_metadata: None"
-    last_contents_chars = 0
-
-    # ★統合呼び出しアダプター（Gemini / OpenAI GPT-6系 / Meta Muse Spark 1.3 三対応）
-    def invoke_model(
-        msg_limit, use_model, curr_thinking, temp, active_secret_directive=""
-    ):
-      recent_messages = all_recent_candidates[-msg_limit:]
-
-      if is_openai_model(use_model):
-        if OpenAI is None:
-          raise RuntimeError(
-              "`openai` パッケージが見つかりません。requirements.txt に `openai` を追加してください。"
-          )
-        oa_client = get_openai_client()
-        if oa_client is None:
-          raise RuntimeError(
-              "Streamlit Secrets に `OPENAI_API_KEY` が設定されていません。"
-          )
-
-        openai_messages, c_chars = build_openai_messages(
-            full_system_instruction,
-            recent_messages,
-            sanitized_action,
-            active_secret_directive,
-        )
-        effort = map_thinking_to_openai_effort(curr_thinking)
-        safe_max_out = (
-            16384 if effort == "xhigh" else max(8192, curr_thinking + 6144)
-        )
-
-        # GPT-6.3 Astra / GPT-6.2 Sol は temperature 等を送ると 400 エラーになるため渡さない
-        resp = oa_client.chat.completions.create(
-            model=use_model,
-            messages=openai_messages,
-            max_completion_tokens=safe_max_out,
-            reasoning_effort=effort,
-        )
-        usage_meta = getattr(resp, "usage", None)
-        usage_raw = format_usage_raw(usage_meta)
-        cost_tuple = calc_openai_usage_cost(usage_meta, use_model)
-
-        text = ""
-        finish_reason = None
-        block_reason = None
-        if getattr(resp, "choices", None):
-          choice = resp.choices[0]
-          msg_obj = getattr(choice, "message", None)
-          refusal_val = getattr(msg_obj, "refusal", None) if msg_obj else None
-          content_val = getattr(msg_obj, "content", None) if msg_obj else None
-          if isinstance(content_val, str):
-            text = content_val.strip()
-          elif isinstance(content_val, list):
-            text = "".join(
-                str(part.get("text", ""))
-                if isinstance(part, dict)
-                else str(getattr(part, "text", ""))
-                for part in content_val
-            ).strip()
-          finish_reason = getattr(choice, "finish_reason", "UNKNOWN")
-          if refusal_val and not text:
-            finish_reason = f"refusal: {str(refusal_val)[:80]}"
-        else:
-          block_reason = "NO_CHOICES"
-
-        return text, finish_reason, block_reason, usage_raw, cost_tuple, c_chars
-
-      if is_meta_model(use_model):
-        if OpenAI is None:
-          raise RuntimeError(
-              "`openai` パッケージが見つかりません。requirements.txt に `openai` を追加してください。"
-          )
-        meta_client = get_meta_client()
-        if meta_client is None:
-          raise RuntimeError(
-              "Streamlit Secrets に `META_API_KEY` が設定されていません。"
-          )
-
-        openai_messages, c_chars = build_openai_messages(
-            full_system_instruction,
-            recent_messages,
-            sanitized_action,
-            active_secret_directive,
-        )
-        effort = map_thinking_to_effort(curr_thinking)
-        safe_max_out = (
-            8192 if effort == "xhigh" else max(4096, curr_thinking + 3072)
-        )
-
-        resp = meta_client.chat.completions.create(
-            model=use_model,
-            messages=openai_messages,
-            temperature=temp,
-            max_completion_tokens=safe_max_out,
-            reasoning_effort=effort,
-        )
-        usage_meta = getattr(resp, "usage", None)
-        usage_raw = format_usage_raw(usage_meta)
-        cost_tuple = calc_meta_usage_cost(usage_meta, use_model)
-
-        text = ""
-        finish_reason = None
-        block_reason = None
-        if getattr(resp, "choices", None):
-          choice = resp.choices[0]
-          msg_obj = getattr(choice, "message", None)
-          content_val = getattr(msg_obj, "content", None) if msg_obj else None
-          if isinstance(content_val, str):
-            text = content_val.strip()
-          elif isinstance(content_val, list):
-            text = "".join(
-                str(part.get("text", ""))
-                if isinstance(part, dict)
-                else str(getattr(part, "text", ""))
-                for part in content_val
-            ).strip()
-          finish_reason = getattr(choice, "finish_reason", "UNKNOWN")
-        else:
-          block_reason = "NO_CHOICES"
-
-        return text, finish_reason, block_reason, usage_raw, cost_tuple, c_chars
-
-      # --- Gemini 呼び出し（Helium は thinking_level 専用・temperature非送信・出力枠は既定に任せる） ---
-      multiturn_contents = build_multiturn_contents(
-          recent_messages, sanitized_action, active_secret_directive
-      )
-      c_chars = sum(
-          len(p.text or "")
-          for c in multiturn_contents
-          for p in (c.parts or [])
-      )
-      if is_helium_model(use_model):
-        helium_level = map_thinking_to_helium_level(curr_thinking)
-        gen_config = types.GenerateContentConfig(
-            system_instruction=full_system_instruction,
-            safety_settings=CUSTOM_SAFETY_SETTINGS,
-            thinking_config=types.ThinkingConfig(thinking_level=helium_level),
-        )
-      else:
-        safe_max_out = max(2048, curr_thinking + 1536)
-        gen_config = types.GenerateContentConfig(
-            system_instruction=full_system_instruction,
-            temperature=temp,
-            max_output_tokens=safe_max_out,
-            safety_settings=CUSTOM_SAFETY_SETTINGS,
-        )
-        if curr_thinking > 0:
-          gen_config.thinking_config = types.ThinkingConfig(
-              thinking_budget=curr_thinking
-          )
-      resp = gemini_client.models.generate_content(
-          model=use_model,
-          contents=multiturn_contents,
-          config=gen_config,
-      )
-      usage_meta = getattr(resp, "usage_metadata", None)
-      usage_raw = format_usage_raw(usage_meta)
-      cost_tuple = calc_usage_cost(usage_meta, use_model)
-
-      text = resp.text.strip() if getattr(resp, "text", None) else ""
-      finish_reason = None
-      block_reason = None
-      if not text:
-        if getattr(resp, "candidates", None):
-          finish_reason = getattr(
-              resp.candidates[0], "finish_reason", "UNKNOWN"
-          )
-        else:
-          block_reason = "不明"
-          if hasattr(resp, "prompt_feedback") and resp.prompt_feedback:
-            block_reason = getattr(
-                resp.prompt_feedback, "block_reason", "SAFETY"
-            )
-
-      return text, finish_reason, block_reason, usage_raw, cost_tuple, c_chars
-
-    with st.spinner("幻想郷の時間を進めています..."):
-      # ★Phase 1: 選択モデル（通信エラーのみ1回同モデルで再試行・400/403系は即フォールバック）
-      for net_try in range(2):
-        try:
-          (
-              candidate_text,
-              finish_reason,
-              block_reason,
-              last_usage_raw,
-              cost_tuple,
-              last_contents_chars,
-          ) = invoke_model(
-              context_rounds * 2,
-              selected_model,
-              thinking_limit,
-              0.85,
-              secret_directive,
-          )
-          step_cost, step_in, step_cache, step_th, step_out = cost_tuple
-          jpy_cost += step_cost
-          un_in_tok += step_in
-          cache_tok += step_cache
-          th_tok += step_th
-          out_tok += step_out
-
-          if candidate_text:
-            if is_refusal_response(candidate_text):
-              primary_fail_reason = "ソフト拒否（ガイドライン辞退応答）"
-              error_detail = "AIがガイドラインを理由に執筆を辞退しました。"
-              break
-            output_story = candidate_text
-            break
-          elif finish_reason:
-            primary_fail_reason = f"応答中断（finish_reason: {finish_reason}）"
-            error_detail = f"AI応答中断（理由: {finish_reason}）。"
-            break
-          else:
-            primary_fail_reason = f"プロンプト事前遮断（{block_reason}）"
-            error_detail = f"プロンプト事前遮断（{block_reason}）"
-            break
-        except Exception as e:
-          primary_fail_reason = (
-              f"API通信エラー（{type(e).__name__}: {str(e)[:120]}）"
-          )
-          error_detail = f"API通信エラー: {str(e)}"
-          status_code = getattr(e, "status_code", None)
-          if status_code in (400, 401, 403):
-            break
-          if net_try == 0:
-            time.sleep(1.5)
-            continue
-
-      # ★Phase 2: 失敗時のみ gemini-helium（直近1往復・low・裏ダイスなし）へフォールバック
-      if not output_story:
-        try:
-          (
-              fb_text,
-              fb_finish_reason,
-              fb_block_reason,
-              last_usage_raw,
-              cost_tuple,
-              last_contents_chars,
-          ) = invoke_model(2, "gemini-helium", 256, 0.75, "")
-          step_cost, step_in, step_cache, step_th, step_out = cost_tuple
-          jpy_cost += step_cost
-          un_in_tok += step_in
-          cache_tok += step_cache
-          th_tok += step_th
-          out_tok += step_out
-
-          if fb_text and not is_refusal_response(fb_text):
-            output_story = fb_text
-            used_fallback = True
-          elif fb_text:
-            error_detail = (
-                f"1回目: {primary_fail_reason} / 2回目(Helium): ガイドライン辞退"
-            )
-          elif fb_finish_reason:
-            error_detail = (
-                f"1回目: {primary_fail_reason} / 2回目(Helium): 応答中断({fb_finish_reason})"
-            )
-          else:
-            error_detail = (
-                f"1回目: {primary_fail_reason} / 2回目(Helium): 事前遮断({fb_block_reason})"
-            )
-        except Exception as e:
-          error_detail = (
-              f"1回目: {primary_fail_reason} / 2回目(Helium): 通信エラー({e})"
-          )
-
-    if not output_story:
-      # 失敗時はメモリもDBも一切汚さず、テキストボックスの文章もそのまま保護される
-      st.error(f"⚠️ {error_detail}")
-      st.info("💡 入力した文章は上のテキストボックスに残っています。そのまま再送信できます。")
-    else:
-      if used_fallback:
-        st.toast(f"🛡️ Heliumへ切替（理由: {primary_fail_reason}）")
-      display_novel_entry("assistant", output_story)
-
-      # 裏ダイス経過ターンの更新（発動したかどうかのネタバレは画面に出さない）
-      if secret_directive and not used_fallback:
-        st.session_state.turns_since_secret_event = 0
-        if secret_tier == "vip":
-          st.session_state.turns_since_vip_event = 0
-        else:
-          st.session_state.turns_since_vip_event += 1
-      else:
-        st.session_state.turns_since_secret_event += 1
-        st.session_state.turns_since_vip_event += 1
-
-      # ★AI応答が成功した瞬間だけ、userとassistantを必ずセットで記録（ズレ完全防止）
-      user_msg = {
-          "role": "user",
-          "content": action_input,
-          "act": current_act,
-      }
-      assistant_msg = {
-          "role": "assistant",
-          "content": output_story,
-          "act": current_act,
-      }
-      if st.session_state.storage_mode == "split":
-        act_list = st.session_state.act_cache.setdefault(current_act, [])
-        act_list.append(user_msg)
-        act_list.append(assistant_msg)
-        updated_act_messages = act_list
-      else:
-        st.session_state.legacy_messages.append(user_msg)
-        st.session_state.legacy_messages.append(assistant_msg)
-        updated_act_messages = [
-            m
-            for m in st.session_state.legacy_messages
-            if m.get("act") == current_act
-        ]
-
-      clear_prepared_exports()
-      st.session_state.story_input_nonce += 1  # 成功時のみ入力欄をクリア
-
-      sum_cost = 0.0
-      finished_this_turn = False
-      if len(updated_act_messages) >= (WINDOW_ROUNDS * 2):
-        finished_this_turn = True
-        with st.spinner("一幕の記憶を要約アーカイブへ記録中..."):
-          new_summary, sum_cost = summarize_old_context(updated_act_messages)
-          st.session_state.summaries.append(new_summary)
-          st.session_state.selected_act = len(st.session_state.summaries) - 1
-          st.session_state.just_finished_act = True
-          st.session_state.scroll_action = "bottom"
-          if st.session_state.storage_mode == "split":
-            st.session_state.act_cache[current_act + 1] = []
-
-      total_turn_cost = jpy_cost + sum_cost
-      sum_note = f" (うち自動要約: {sum_cost:.2f}円)" if sum_cost > 0 else ""
-      st.session_state.last_cost_info = (
-          f"💰 直前ラリー: **約 {total_turn_cost:.2f} 円**{sum_note}\n"
-          f"- 入力: {un_in_tok:,} tok (キャッシュ: {cache_tok:,} tok)\n"
-          f"- 思考: {th_tok:,} tok / 出力: {out_tok:,} tok"
-      )
-
-      sys_len = len(system_base_text)
-      memo_len = len(memo_block)
-      arc_len = len(archive_block)
-      display_contents_chars = max(
-          0,
-          last_contents_chars
-          - (len(secret_directive) if not used_fallback else 0),
-      )
-      total_chars = sys_len + memo_len + arc_len + display_contents_chars
-      st.session_state.last_debug_info = {
-          "breakdown": (
-              f"**送信文字数の内訳（計 {total_chars:,} 字）**\n"
-              f"- 使用モデル: `{selected_model}`\n"
-              f"- 気まぐれ遭遇: {'稼働中 (' + str(secret_encounter_rate) + '%)' if secret_encounter_rate > 0 else 'オフ'}\n"
-              f"- 基本指示: {sys_len:,} 字\n"
-              f"- 世界観・キャラ設定: {memo_len:,} 字\n"
-              f"- 過去要約: {arc_len:,} 字 "
-              f"（全文{full_cnt} / 抜粋{excerpt_cnt} / 見出し{title_cnt} / 除外{skip_cnt}）\n"
-              f"- 直近ログ＋入力: {display_contents_chars:,} 字"
-          ),
-          "usage_raw": last_usage_raw,
-          "fallback_reason": primary_fail_reason if used_fallback else None,
-      }
-
-      # ★保存処理（分割モード時は通常ターン＝現在幕30KBだけ！ 幕完結時のみ親も更新）
-      if st.session_state.storage_mode == "split":
-        ok_act, err_act = save_act_row(current_act, updated_act_messages)
-        if not ok_act:
-          if finished_this_turn:
-            st.session_state.pending_retry = {
-                "type": "both",
-                "act": current_act,
-            }
-        elif finished_this_turn:
-          ok_main, _ = save_main_row(
-              st.session_state.summaries,
-              st.session_state.world_text,
-              st.session_state.characters,
-          )
-          if ok_main:
-            st.rerun()
-        else:
-          st.rerun()
-      else:
-        ok, _ = save_main_row(
-            st.session_state.summaries,
-            st.session_state.world_text,
-            st.session_state.characters,
-        )
-        if ok:
-          st.rerun()
-
-  # ★保存失敗時でも画面を落とさず、そのままエラー詳細と再保存ボタンを表示
-  if st.session_state.get("unsaved_error"):
-    st.error(
-        f"⚠️ 物語の生成は完了しましたが、Supabaseへの保存に失敗しました。\n\n"
-        f"**エラー詳細:** {st.session_state.unsaved_error}"
+    st.markdown("#### 1. テスト検品（1〜2人だけプレビュー生成してバイアス確認）")
+    test_selected_labels = st.multiselect(
+        "検品するキャラクターを選択（1〜3人推奨）",
+        options=list(cand_label_map.keys()),
+        max_selections=3,
+        key="bootstrap_test_multiselect",
     )
     if st.button(
-        "💾 未保存データを再保存する",
-        key="main_retry_save",
-        type="primary",
+        "🔍 選択キャラでテスト検品を生成（まだDBへ保存しません）",
+        key="btn_bootstrap_test",
+        disabled=(len(test_selected_labels) == 0),
         use_container_width=True,
     ):
-      retry_ok, retry_err = retry_pending_save(current_act)
-      if retry_ok:
-        st.toast("💾 再保存に成功しました！")
-        st.rerun()
-      else:
-        st.error(f"⚠️ 再保存にも失敗しました: {retry_err}")
-
-# 6. 最下部アンカー設置 ＆ スクロール実行
-st.markdown('<div id="page-bottom-anchor"></div>', unsafe_allow_html=True)
-
-if st.session_state.scroll_action:
-  execute_scroll(st.session_state.scroll_action)
-  st.session_state.scroll_action = None
+      selected_objs = [cand_label_map[lbl] for lbl in test_selected_labels]
+      with st.spinner("全幕要約と直近生ログからテスト生成中..."):
+        recent_txt, r_err = collect_recent_acts_for_bootstrap(
+            current_act, boot_recent_acts
+        )
+        if r_err:
+          st.error(f"⚠️ 直近生ログの読み込みに失敗しました: {r_err}")
+        else:
+          gen_map, gen_cost, g_err = bootstrap_characters_ai_memory_batch(
+              selected_objs,
