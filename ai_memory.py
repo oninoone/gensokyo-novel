@@ -13,6 +13,27 @@ from story_prompts import (
 AI_MEMORY_MAX_ANCHORS = 4
 AI_MEMORY_MAX_HISTORY = 5
 
+STOP_SHORT_WORDS = {
+    "真斉",
+    "お前",
+    "私",
+    "僕",
+    "俺",
+    "貴方",
+    "あなた",
+    "妹様",
+    "お姉様",
+    "人間",
+    "妖怪",
+    "魔法",
+    "神社",
+    "天狗",
+    "河童",
+    "幻想",
+    "世界",
+    "大結界",
+}
+
 
 def make_empty_ai_memory():
   return {
@@ -28,10 +49,14 @@ def normalize_ai_memory(mem):
     return make_empty_ai_memory()
   raw_anchors = mem.get("anchors", [])
   if isinstance(raw_anchors, str):
-    raw_anchors = [s.strip() for s in re.split(r"[\n/／]+", raw_anchors) if s.strip()]
+    raw_anchors = [
+        s.strip() for s in re.split(r"[\n/／]+", raw_anchors) if s.strip()
+    ]
   elif not isinstance(raw_anchors, list):
     raw_anchors = []
-  clean_anchors = [str(a).strip() for a in raw_anchors if str(a).strip()][:AI_MEMORY_MAX_ANCHORS]
+  clean_anchors = [str(a).strip() for a in raw_anchors if str(a).strip()][
+      :AI_MEMORY_MAX_ANCHORS
+  ]
   try:
     updated_act = int(mem.get("updated_act", 0) or 0)
   except (TypeError, ValueError):
@@ -155,10 +180,130 @@ def extract_json_object(raw_text):
   return None
 
 
+def compute_shared_name_parts(characters):
+  """2人以上の登録キャラで重複する姓・パーツ（例：スカーレット、古明地）を検出する"""
+  part_owners = {}
+  for c in characters:
+    name = str(c.get("name", "") or "").strip()
+    if not name:
+      continue
+    owner_key = c.get("id") or name
+    parts = set()
+    for seg in re.split(r"[・\s　（）()【】]+", name):
+      seg = seg.strip()
+      if len(seg) >= 2:
+        parts.add(seg)
+      for chunk in re.findall(r"[一-龥々]+|[ァ-ヶー]+|[ぁ-ん]+", seg):
+        if len(chunk) >= 2:
+          parts.add(chunk)
+        if re.fullmatch(r"[一-龥々]{4,}", chunk):
+          parts.add(chunk[:2])
+    for p in parts:
+      part_owners.setdefault(p, set()).add(owner_key)
+  return {p for p, owners in part_owners.items() if len(owners) >= 2}
+
+
+def extract_character_name_terms(char_obj, shared_parts, corpus_text=""):
+  """キャラ名とdescから(強一致トークン集合, 1文字名候補集合)を自動生成する"""
+  name = str(char_obj.get("name", "") or "").strip()
+  desc = str(char_obj.get("desc", "") or "").strip()
+  strong_tokens = set()
+  single_char_given = set()
+
+  if name:
+    strong_tokens.add(name)
+
+  segs = [
+      s.strip() for s in re.split(r"[・\s　（）()【】]+", name) if s.strip()
+  ]
+  for seg in segs:
+    if seg in shared_parts:
+      continue
+    if len(seg) >= 2:
+      strong_tokens.add(seg)
+    for chunk in re.findall(r"[一-龥々]+|[ァ-ヶー]+|[ぁ-ん]+", seg):
+      if chunk in shared_parts:
+        # 共有姓（例：古明地）は誤爆防止のためさらに分解しない
+        continue
+      if len(chunk) >= 2:
+        strong_tokens.add(chunk)
+      if re.fullmatch(r"[一-龥々]{4,}", chunk):
+        for cand in (chunk[:2], chunk[-2:]):
+          if cand not in shared_parts:
+            strong_tokens.add(cand)
+        if len(chunk) == 4:
+          if chunk[:3] not in shared_parts:
+            strong_tokens.add(chunk[:3])
+          # 3文字姓+1文字名（例：射命丸文、飯綱丸龍）のみ1文字名候補に追加
+          if chunk[2] in ("丸",):
+            single_char_given.add(chunk[-1])
+        elif len(chunk) >= 5:
+          if chunk[-3:] not in shared_parts:
+            strong_tokens.add(chunk[-3:])
+          if chunk[:3] not in shared_parts:
+            strong_tokens.add(chunk[:3])
+      elif re.fullmatch(r"[一-龥々]{3}", chunk):
+        head2, tail2 = chunk[:2], chunk[-2:]
+        if head2 not in shared_parts:
+          strong_tokens.add(head2)
+        if tail2 not in shared_parts:
+          strong_tokens.add(tail2)
+        # 1+2型（紅美鈴、孫美天）か 2+1型（犬走椛、鍵山雛、菅牧典、八雲紫）かをデータから判定
+        check_text = f"{desc}\n{corpus_text}".replace(chunk, "")
+        if tail2 not in check_text:
+          single_char_given.add(chunk[-1])
+
+  # desc中の「真斉からは『〇〇(さん/ちゃん/様/くん)』と呼ばれる」から愛称を補助抽出
+  for m in re.finditer(
+      r"真斉からは「?([^」\s、。]+?)(?:さん|ちゃん|様|くん)?」?と呼ばれ",
+      desc,
+  ):
+    nick = m.group(1).strip()
+    if (
+        len(nick) >= 2
+        and nick not in shared_parts
+        and nick not in STOP_SHORT_WORDS
+    ):
+      strong_tokens.add(nick)
+
+  strong_tokens = {
+      t
+      for t in strong_tokens
+      if len(t) >= 2 and t not in STOP_SHORT_WORDS and t not in shared_parts
+  }
+  return strong_tokens, single_char_given
+
+
+def build_character_match_regex(char_obj, shared_parts, corpus_text=""):
+  """キャラの出現を誤爆少なく高精度に検出する正規表現を組み立てる"""
+  strong_tokens, single_chars = extract_character_name_terms(
+      char_obj, shared_parts, corpus_text
+  )
+  patterns = []
+  for t in sorted(strong_tokens, key=len, reverse=True):
+    esc = re.escape(t)
+    if t == "博麗":
+      patterns.append(rf"{esc}(?!神社|大結界|の巫女)")
+    elif t == "守矢":
+      patterns.append(rf"{esc}(?!神社)")
+    else:
+      patterns.append(esc)
+  for ch in sorted(single_chars):
+    patterns.append(
+        rf"(?<![一-龥々ァ-ヶーの]){re.escape(ch)}"
+        r"(?:「|（|\(|は|が|も|たち|さん|様|ちゃん"
+        r"|と(?:の|確認|対|話|共)|から(?:は|の|も)|に(?:対|は|も|よ))"
+    )
+  if not patterns:
+    return None
+  return re.compile("|".join(patterns))
+
+
 def find_mentioned_characters(characters, text_blob):
-  """今回の幕のログや要約に登場・言及された登録済み（読込ON）キャラクターを抽出する（東方キャラのフルネーム・略称対応）"""
+  """今回の幕のログや要約に登場・言及された登録済み（読込ON）キャラクターを抽出する"""
   if not text_blob:
     return []
+  shared_parts = compute_shared_name_parts(characters)
   matched = []
   for c in characters:
     if not c.get("active", True):
@@ -166,43 +311,67 @@ def find_mentioned_characters(characters, text_blob):
     name = str(c.get("name", "") or "").strip()
     if not name:
       continue
-    if name in text_blob:
-      matched.append(c)
-      continue
-
-    # 1. 記号区切りパーツ（例：レミリア・スカーレット -> レミリア / スカーレット）
-    tokens = set()
-    for seg in re.split(r"[・\s　（）()【】]+", name):
-      seg = seg.strip()
-      if len(seg) >= 2:
-        tokens.add(seg)
-      # 2. 文字種境界分割（例：古明地さとり -> 古明地 / さとり、鈴仙 -> 鈴仙）
-      for chunk in re.findall(r"[一-龥々]+|[ァ-ヶー]+|[ぁ-ん]+", seg):
-        if len(chunk) >= 2:
-          tokens.add(chunk)
-        # 3. 4文字以上の漢字フルネームは先頭2字・末尾2字・末尾3字も照合（例：霧雨魔理沙、博麗霊夢、西行寺幽々子）
-        if re.fullmatch(r"[一-龥々]{4,}", chunk):
-          tokens.add(chunk[:2])
-          tokens.add(chunk[-2:])
-          if len(chunk) >= 5:
-            tokens.add(chunk[-3:])
-        # 4. 3文字の漢字名（例：八雲紫、射命丸文など）は先頭2字＋末尾1字の発言・心理パターンで照合
-        if re.fullmatch(r"[一-龥々]{3}", chunk):
-          tokens.add(chunk[:2])
-
-    hit = any(tok in text_blob for tok in tokens)
-    if not hit and re.fullmatch(r"[一-龥々]{3,5}", name):
-      # 1文字名キャラ（紫、藍、文、橙など）の台詞・心理描写パターン（誤爆防止のため括弧付きのみ）
-      last_ch = name[-1]
-      if any(f"{last_ch}{mark}" in text_blob for mark in ("「", "（", "(")):
-        hit = True
-
-    if hit:
+    regex = build_character_match_regex(c, shared_parts, text_blob)
+    if regex and regex.search(text_blob):
       matched.append(c)
   return matched
 
 
-def call_helium_json(gemini_client, calc_usage_cost_fn, prompt, thinking_level="medium"):
+def rank_relevant_acts_for_character(
+    char_obj,
+    all_characters,
+    summaries,
+    current_act,
+    current_act_text="",
+):
+  """対象キャラが登場している幕番号を『主要登場幕（新しい順）→軽微登場幕（新しい順）』で返す"""
+  shared_parts = compute_shared_name_parts(all_characters)
+  corpus = "\n".join(summaries) + "\n" + (current_act_text or "")
+  regex = build_character_match_regex(char_obj, shared_parts, corpus)
+  if regex is None:
+    return []
+
+  act_counts = []
+  for idx, s in enumerate(summaries, start=1):
+    cnt = len(regex.findall(s))
+    if cnt > 0:
+      act_counts.append((idx, cnt))
+
+  if current_act_text:
+    curr_cnt = len(regex.findall(current_act_text))
+    if curr_cnt > 0:
+      act_counts.append((int(current_act), curr_cnt))
+
+  if not act_counts:
+    return []
+
+  # 1. 主要登場幕（要約/現在幕内で2回以上登場）を新しい順に優先
+  major_desc = [a for a, cnt in reversed(act_counts) if cnt >= 2]
+  # 2. 軽微登場幕（1回登場）を新しい順に続ける（生ログ欠損時の繰り上げ候補にもなる）
+  minor_desc = [a for a, cnt in reversed(act_counts) if cnt == 1]
+  return major_desc + minor_desc
+
+
+def select_char_act_logs(ranked_acts, act_logs_map, max_acts=2):
+  """優先順位付き候補リストから、実際に生ログが存在する幕を最大max_acts件選んで時系列で返す"""
+  limit = max(0, int(max_acts))
+  if limit == 0 or not ranked_acts:
+    return [], ""
+  chosen = []
+  for a_num in ranked_acts:
+    txt = (act_logs_map.get(a_num) or "").strip()
+    if txt:
+      chosen.append(a_num)
+      if len(chosen) >= limit:
+        break
+  chosen.sort()
+  combined = "\n\n".join([act_logs_map[a] for a in chosen])
+  return chosen, combined
+
+
+def call_helium_json(
+    gemini_client, calc_usage_cost_fn, prompt, thinking_level="medium"
+):
   """gemini-heliumでJSON応答を取得し、(parsed_dict, cost_jpy, error_str) を返す"""
   try:
     resp = gemini_client.models.generate_content(
@@ -336,19 +505,8 @@ def update_characters_ai_memory_for_act(
   return updated_count, cost_jpy, None
 
 
-def bootstrap_characters_ai_memory_batch(
-    gemini_client,
-    calc_usage_cost_fn,
-    target_chars,
-    summaries,
-    recent_logs_text,
-    world_text,
-    current_act,
-):
-  """ハイブリッド方式（全幕要約＋直近生ログ＋参考用desc）で対象キャラ群の初回ai_memoryを生成する"""
-  if not target_chars:
-    return {}, 0.0, None
-
+def build_bootstrap_shared_prefix(summaries, world_text, current_act):
+  """初回生成で全キャラ共通の先頭固定ブロックを作成（暗黙キャッシュ95%OFFを最大化）"""
   summaries_lines = []
   for idx, s in enumerate(summaries, start=1):
     summaries_lines.append(f"[第{idx}幕]\n{sanitize_for_api(s).strip()}")
@@ -357,25 +515,16 @@ def bootstrap_characters_ai_memory_batch(
       if summaries_lines
       else "（要約はまだありません）"
   )
-
-  char_specs = [
-      {
-          "id": c["id"],
-          "name": c["name"].strip(),
-          "reference_manual_note": sanitize_for_api(c.get("desc", "")).strip(),
-      }
-      for c in target_chars
-  ]
   world_hint = sanitize_for_api(world_text.strip())[:1800] if world_text else ""
 
-  prompt = f"""あなたは東方Project二次創作長編群像劇『真斉幻想禄』の裏方記録官です。
-これまでの歴史（全幕の要約）と直近の空気感（直近幕の生ログ）をもとに、指定キャラクターそれぞれの「現在の内面メモリ（ai_memory）」を初回構築してください。
+  return f"""あなたは東方Project二次創作長編群像劇『真斉幻想禄』の裏方記録官です。
+これまでの歴史（全幕の要約）と、対象キャラクターが登場した主要幕の生ログをもとに、対象キャラクターの「現在の内面メモリ（ai_memory）」を初回構築してください。
 
 【最重要ルール：バイアス除去とハイブリッド統合】
-1. **手動メモの感情記述を鵜呑みにしない**：`reference_manual_note` は従来の人間側メモであり、書き手の願望やバイアスが混じっている可能性がある。種族・陣営・基本性格や客観的事実の参考にはしてよいが、**『真斉への感情・距離感・思惑』は必ず全幕要約と直近生ログの実際のやり取りを最優先して、キャラクター本人の視点から再構築すること**。
+1. **手動メモの感情記述を鵜呑みにしない**：`reference_manual_note` は従来の人間側メモであり、書き手の願望やバイアスが混じっている可能性がある。種族・陣営・基本性格や客観的事実の参考にはしてよいが、**『真斉への感情・距離感・思惑』は必ず全幕要約と登場幕の生ログにおける実際のやり取りを最優先して、キャラクター本人の視点から再構築すること**。
 2. **迎合バイアスの禁止**：安易に「真斉を信頼している」「好意を抱いている」と美化しない。警戒・呆れ・面白がり・利用価値・気まずさ・人外としての余裕や格の違い・無関心など、割り切れない本音をリアルに書くこと。
-3. **直近の温度感を重視**：数十幕前の古い距離感ではなく、「現在の最新時点（第{current_act}幕）」での距離感と今の関心事・企みを中心に据えること。最近出番がないキャラは「最後に接点があった時の印象と、離れている間の距離感」として自然に記録すること。
-4. **情報の非対称性の厳守**：そのキャラ本人が劇中で実際に体験・見聞・伝聞したことだけを記録し、他者の秘密を混ぜないこと。
+3. **現在の時点での温度感を重視**：過去の古い距離感のまま止めず、現在（第{current_act}幕時点）における関係性の着地点と今の関心事・企みを中心に据えること。しばらく出番が空いているキャラは「最後に接点があった時の印象と、その後の距離感」として自然に記録すること。
+4. **情報の非対称性の厳守**：そのキャラ本人が劇中で実際に体験・見聞・伝聞したことだけを記録し、他者の秘密や別の場所での出来事を混ぜないこと。
 5. **形式と文字量**：
    - `impression`：今の真斉に対する率直な印象・距離感（60〜120文字目安）
    - `agenda`：今ひそかに抱えている思惑・関心事・企み（60〜120文字目安）
@@ -383,55 +532,70 @@ def bootstrap_characters_ai_memory_batch(
 
 【出力JSONスキーマ（これ以外のキーや説明文は出力しないこと）】
 {{
-  "memories": [
-    {{
-      "id": "対象キャラクターのid",
-      "name": "キャラクター名",
-      "impression": "...",
-      "agenda": "...",
-      "anchors": ["...", "..."]
-    }}
-  ]
+  "id": "対象キャラクターのid",
+  "name": "キャラクター名",
+  "impression": "...",
+  "agenda": "...",
+  "anchors": ["...", "..."]
 }}
 
 【世界観の前提】
 {world_hint}
 
-【初回構築の対象キャラクター】
-{json.dumps(char_specs, ensure_ascii=False, indent=2)}
-
 【これまでの歴史（全幕の要約）】
 {all_summaries_text}
-
-【直近の空気感（直近幕の生ログ）】
-{recent_logs_text if recent_logs_text else "（直近の生ログなし）"}
 """
+
+
+def bootstrap_single_character_ai_memory(
+    gemini_client,
+    calc_usage_cost_fn,
+    shared_prefix,
+    char_obj,
+    char_logs_text,
+    used_acts,
+    current_act,
+):
+  """キャッシュ最適化プレフィックス＋そのキャラ専用登場幕生ログで1人分の初回ai_memoryを構築する"""
+  char_spec = {
+      "id": char_obj["id"],
+      "name": char_obj["name"].strip(),
+      "reference_manual_note": sanitize_for_api(
+          char_obj.get("desc", "")
+      ).strip(),
+  }
+  acts_label = (
+      "・".join([f"第{a}幕" for a in used_acts])
+      if used_acts
+      else "該当する保存済み生ログなし（全幕要約のみ参照）"
+  )
+
+  prompt = (
+      shared_prefix
+      + f"""
+【今回の初回構築対象キャラクター】
+{json.dumps(char_spec, ensure_ascii=False, indent=2)}
+
+【このキャラクターが登場した主要幕の生ログ（自動抽出：{acts_label}）】
+{char_logs_text if char_logs_text else "（該当幕の生ログは未保存のため、全幕の要約から温度感と関係性を再構築してください）"}
+"""
+  )
 
   parsed, cost_jpy, err = call_helium_json(
       gemini_client, calc_usage_cost_fn, prompt, thinking_level="medium"
   )
   if err or not parsed:
-    return {}, cost_jpy, err
+    return None, cost_jpy, err
 
-  items = parsed.get("memories", [])
-  if not isinstance(items, list):
-    return {}, cost_jpy, "memories配列が見つかりませんでした"
+  # 万が一 {"memories": [...]} のラップで返った場合も吸収
+  if "memories" in parsed and isinstance(parsed["memories"], list) and parsed["memories"]:
+    parsed = parsed["memories"][0]
 
-  by_id = {c["id"]: c for c in target_chars}
-  by_name = {c["name"].strip(): c for c in target_chars}
-  results = {}
-  for item in items:
-    if not isinstance(item, dict):
-      continue
-    cid = str(item.get("id", "") or "").strip()
-    cname = str(item.get("name", "") or "").strip()
-    matched = by_id.get(cid) or by_name.get(cname)
-    if matched:
-      mem = normalize_ai_memory(item)
-      mem["updated_act"] = int(current_act)
-      results[matched["id"]] = mem
-
-  return results, cost_jpy, None
+  mem = normalize_ai_memory(parsed)
+  mem["updated_act"] = int(current_act)
+  if not has_ai_memory_content(mem):
+    return None, cost_jpy, "生成結果が空でした"
+  return mem, cost_jpy, None
 
 
 def render_character_ai_memory_box(char_obj, sync_and_save_fn):
@@ -511,34 +675,74 @@ def render_character_ai_memory_box(char_obj, sync_and_save_fn):
             st.error(f"⚠️ クリアの保存に失敗しました: {err_clr}")
 
 
+def _prepare_char_specific_logs(
+    target_chars,
+    all_characters,
+    summaries,
+    current_act,
+    fetch_act_logs_fn,
+    max_acts_per_char,
+):
+  """対象キャラごとに登場幕を自動探索し、必要な幕の生ログをまとめてDB取得する"""
+  # 進行中の現在幕も探索対象に含める
+  curr_map, curr_err = fetch_act_logs_fn([current_act])
+  if curr_err:
+    return None, None, curr_err
+  curr_act_text = curr_map.get(current_act, "")
+
+  ranked_by_cid = {}
+  acts_to_fetch = set()
+  # 生ログ欠損時の自動繰り上げも考慮し、各キャラ上位 max_acts_per_char + 2 幕まで候補を事前取得
+  prefetch_cap = max(0, int(max_acts_per_char)) + 2
+  for c in target_chars:
+    ranked = rank_relevant_acts_for_character(
+        c, all_characters, summaries, current_act, curr_act_text
+    )
+    ranked_by_cid[c["id"]] = ranked
+    if max_acts_per_char > 0:
+      for a_num in ranked[:prefetch_cap]:
+        if a_num != current_act:
+          acts_to_fetch.add(a_num)
+
+  act_logs_map = dict(curr_map)
+  if acts_to_fetch:
+    fetched_map, f_err = fetch_act_logs_fn(sorted(acts_to_fetch))
+    if f_err:
+      return None, None, f_err
+    act_logs_map.update(fetched_map)
+
+  return ranked_by_cid, act_logs_map, None
+
+
 def render_bootstrap_tool(
     gemini_client,
     calc_usage_cost_fn,
     current_act,
-    collect_recent_fn,
+    fetch_act_logs_fn,
     sync_and_save_fn,
 ):
-  """設定画面最下部のハイブリッド初回生成・検品ツールを描画する"""
+  """設定画面最下部のハイブリッド初回生成・検品ツールを描画する（キャラ別登場幕ピンポイント自動参照）"""
   characters = st.session_state.characters
   total_char_count = len(characters)
   mem_filled_cnt = sum(
       1 for c in characters if has_ai_memory_content(c.get("ai_memory"))
   )
   with st.expander(
-      f"🧪 AI自律メモリ 初回生成・検品ツール（ハイブリッド方式 / 生成済み: {mem_filled_cnt}/{total_char_count}人）",
+      f"🧪 AI自律メモリ 初回生成・検品ツール（キャラ別登場幕 自動参照 / 生成済み: {mem_filled_cnt}/{total_char_count}人）",
       expanded=False,
   ):
     st.caption(
-        "これまでの『全幕の要約』＋『直近N幕の生ログ』＋『手動設定（参考資料・感情の鵜呑み禁止）』を使って、"
-        "現在の幻想郷の住人たちの本音を初回構築します。本番の一括生成は中身を見せないブラインド方式で保存されます。"
+        "これまでの『全幕の要約』に加えて、各キャラが実際に登場した最新の主要幕を自動探索し、"
+        "その幕の生ログだけをピンポイントで読み込んで本音を初回構築します。"
+        "全幕要約を先頭に固定するため、人数が増えても暗黙キャッシュが効いて低コストで回せます。"
     )
-    boot_recent_acts = st.slider(
-        "直近の生ログを参照する幕数",
+    boot_acts_per_char = st.slider(
+        "各キャラにつき自動参照する登場幕の生ログ数",
         min_value=0,
-        max_value=10,
-        value=3,
-        key="bootstrap_recent_acts_slider",
-        help="直近3〜5幕の生ログを添えることで、歴史の重みと最新の温度感を両立します。",
+        max_value=5,
+        value=2,
+        key="bootstrap_acts_per_char_slider",
+        help="各キャラが直近でしっかり登場した幕を自動で特定して生ログを参照します（2幕が精度とコストの最適バランス・0なら全幕要約のみ）。",
     )
 
     active_candidates = [
@@ -548,7 +752,7 @@ def render_bootstrap_tool(
     ]
     cand_label_map = {f"{c['name']} ({c['id']})": c for c in active_candidates}
 
-    st.markdown("#### 1. テスト検品（1〜2人だけプレビュー生成してバイアス確認）")
+    st.markdown("#### 1. テスト検品（1〜3人だけプレビュー生成してバイアス確認）")
     test_selected_labels = st.multiselect(
         "検品するキャラクターを選択（1〜3人推奨）",
         options=list(cand_label_map.keys()),
@@ -562,26 +766,58 @@ def render_bootstrap_tool(
         use_container_width=True,
     ):
       selected_objs = [cand_label_map[lbl] for lbl in test_selected_labels]
-      with st.spinner("全幕要約と直近生ログからテスト生成中..."):
-        recent_txt, r_err = collect_recent_fn(current_act, boot_recent_acts)
-        if r_err:
-          st.error(f"⚠️ 直近生ログの読み込みに失敗しました: {r_err}")
+      with st.spinner("各キャラの登場幕を自動探索し、テスト検品を生成中..."):
+        ranked_map, act_logs_map, prep_err = _prepare_char_specific_logs(
+            selected_objs,
+            characters,
+            st.session_state.summaries,
+            current_act,
+            fetch_act_logs_fn,
+            boot_acts_per_char,
+        )
+        if prep_err:
+          st.error(f"⚠️ 登場幕の生ログ読み込みに失敗しました: {prep_err}")
         else:
-          gen_map, gen_cost, g_err = bootstrap_characters_ai_memory_batch(
-              gemini_client,
-              calc_usage_cost_fn,
-              selected_objs,
+          shared_prefix = build_bootstrap_shared_prefix(
               st.session_state.summaries,
-              recent_txt,
               st.session_state.world_text,
               current_act,
           )
-          if g_err:
-            st.error(f"⚠️ テスト生成に失敗しました: {g_err}")
+          gen_results = {}
+          used_acts_info = {}
+          total_cost = 0.0
+          errors = []
+          for c_obj in selected_objs:
+            chosen_acts, c_logs = select_char_act_logs(
+                ranked_map.get(c_obj["id"], []),
+                act_logs_map,
+                boot_acts_per_char,
+            )
+            mem, c_cost, c_err = bootstrap_single_character_ai_memory(
+                gemini_client,
+                calc_usage_cost_fn,
+                shared_prefix,
+                c_obj,
+                c_logs,
+                chosen_acts,
+                current_act,
+            )
+            total_cost += c_cost
+            if c_err or not mem:
+              errors.append(f"{c_obj['name']}: {c_err}")
+            else:
+              gen_results[c_obj["id"]] = mem
+              used_acts_info[c_obj["id"]] = chosen_acts
+
+          if errors and not gen_results:
+            st.error(f"⚠️ テスト生成に失敗しました: {' / '.join(errors)}")
           else:
+            if errors:
+              st.warning(f"⚠️ 一部キャラの生成に失敗: {' / '.join(errors)}")
             st.session_state.bootstrap_preview_results = {
-                "results": gen_map,
-                "cost": gen_cost,
+                "results": gen_results,
+                "used_acts": used_acts_info,
+                "cost": total_cost,
                 "act": current_act,
             }
 
@@ -592,10 +828,17 @@ def render_bootstrap_tool(
           " — 迎合バイアスで全員デレていないか、文量や温度感を確認してください。"
       )
       char_lookup = {c["id"]: c for c in characters}
+      used_acts_map = prev_data.get("used_acts", {})
       for cid, mem in prev_data["results"].items():
         c_name = char_lookup.get(cid, {}).get("name", cid)
+        ref_acts = used_acts_map.get(cid, [])
+        ref_badge = (
+            " / ".join([f"第{a}幕" for a in ref_acts])
+            if ref_acts
+            else "全幕要約のみ（生ログ該当なし）"
+        )
         with st.container(border=True):
-          st.markdown(f"**{c_name}**")
+          st.markdown(f"**{c_name}**　`自動参照生ログ: {ref_badge}`")
           st.markdown(f"- **印象・距離感**：{mem['impression']}")
           st.markdown(f"- **秘めた思惑**：{mem['agenda']}")
           if mem["anchors"]:
@@ -646,7 +889,8 @@ def render_bootstrap_tool(
         if overwrite_existing or not has_ai_memory_content(c.get("ai_memory"))
     ]
     st.caption(
-        f"対象: AI読込ONのうち **{len(batch_targets)}人**（5人ずつのバッチで生成し、中身は画面に表示せず保存します）"
+        f"対象: AI読込ONのうち **{len(batch_targets)}人**"
+        "（キャラごとに登場幕の生ログを自動ピンポイント参照し、中身を一切表示せずDBへ保存します）"
     )
     if st.button(
         f"🚀 対象 {len(batch_targets)} 人のAI内面をブラインド一括生成＆保存",
@@ -655,52 +899,69 @@ def render_bootstrap_tool(
         disabled=(len(batch_targets) == 0),
         use_container_width=True,
     ):
-      recent_txt, r_err = collect_recent_fn(current_act, boot_recent_acts)
-      if r_err:
-        st.error(f"⚠️ 直近生ログの読み込みに失敗しました: {r_err}")
+      prog = st.progress(0.0, text="各キャラの登場幕を探索・生ログを取得中...")
+      ranked_map, act_logs_map, prep_err = _prepare_char_specific_logs(
+          batch_targets,
+          characters,
+          st.session_state.summaries,
+          current_act,
+          fetch_act_logs_fn,
+          boot_acts_per_char,
+      )
+      if prep_err:
+        prog.empty()
+        st.error(f"⚠️ 登場幕の生ログ読み込みに失敗しました: {prep_err}")
       else:
-        prog = st.progress(0.0, text="ハイブリッド初回生成を開始しています...")
-        batch_size = 5
+        shared_prefix = build_bootstrap_shared_prefix(
+            st.session_state.summaries,
+            st.session_state.world_text,
+            current_act,
+        )
         total_t = len(batch_targets)
         total_cost = 0.0
         applied_total = 0
-        failed_batches = []
+        failed_chars = []
         char_lookup = {c["id"]: c for c in characters}
 
-        for start_i in range(0, total_t, batch_size):
-          chunk = batch_targets[start_i : start_i + batch_size]
-          done_before = start_i
+        for idx_c, c_obj in enumerate(batch_targets):
           prog.progress(
-              done_before / max(1, total_t),
-              text=f"AI内面メモリ構築中... ({done_before}/{total_t}人 完了)",
+              idx_c / max(1, total_t),
+              text=f"AI内面メモリ構築中... ({idx_c}/{total_t}人 完了)",
           )
-          gen_map, b_cost, b_err = bootstrap_characters_ai_memory_batch(
+          chosen_acts, c_logs = select_char_act_logs(
+              ranked_map.get(c_obj["id"], []),
+              act_logs_map,
+              boot_acts_per_char,
+          )
+          mem, c_cost, c_err = bootstrap_single_character_ai_memory(
               gemini_client,
               calc_usage_cost_fn,
-              chunk,
-              st.session_state.summaries,
-              recent_txt,
-              st.session_state.world_text,
+              shared_prefix,
+              c_obj,
+              c_logs,
+              chosen_acts,
               current_act,
           )
-          total_cost += b_cost
-          if b_err:
-            failed_batches.append(b_err)
+          total_cost += c_cost
+          if c_err or not mem:
+            failed_chars.append(f"{c_obj['name']}({c_err})")
           else:
-            for cid, mem in gen_map.items():
-              if cid in char_lookup:
-                if apply_ai_memory_to_character(
-                    char_lookup[cid], mem, current_act
-                ):
-                  applied_total += 1
+            if c_obj["id"] in char_lookup:
+              if apply_ai_memory_to_character(
+                  char_lookup[c_obj["id"]], mem, current_act
+              ):
+                applied_total += 1
 
-        prog.progress(0.95, text="Supabaseへブラインド保存中...")
+        prog.progress(0.96, text="Supabaseへブラインド保存中...")
         ok_all, err_all = sync_and_save_fn()
         prog.empty()
         if ok_all:
-          msg = f"🔒 {applied_total}人のAI内面メモリをブラインド生成＆保存しました（目安コスト: 約 {total_cost:.2f} 円）"
-          if failed_batches:
-            st.warning(f"{msg} ※一部バッチ失敗あり: {failed_batches[0]}")
+          msg = (
+              f"🔒 {applied_total}人のAI内面メモリをブラインド生成＆保存しました"
+              f"（目安コスト: 約 {total_cost:.2f} 円）"
+          )
+          if failed_chars:
+            st.warning(f"{msg} ※一部失敗: {', '.join(failed_chars[:3])}")
           else:
             st.toast(msg)
           st.rerun()
