@@ -1212,36 +1212,38 @@ def summarize_old_context(raw_messages):
 
 
 
-def collect_recent_acts_for_bootstrap(current_act, recent_acts_count=3):
-  """初回生成ハイブリッド用：直近N幕の生ログをテキスト化して返す"""
-  n = max(0, int(recent_acts_count))
-  if n == 0:
-    return "", None
-  start_act = max(1, current_act - n + 1)
-  target_acts = list(range(start_act, current_act + 1))
+def fetch_acts_texts_for_bootstrap(act_nums):
+  """初回生成用：指定した幕番号リストの生ログをまとめて取得し {act_num: text} で返す"""
+  target_acts = sorted({int(a) for a in (act_nums or []) if int(a) >= 1})
+  if not target_acts:
+    return {}, None
 
   if st.session_state.storage_mode == "split":
     missing = [a for a in target_acts if a not in st.session_state.act_cache]
-    if missing:
-      fetched, err = fetch_acts_batch(missing)
+    for i in range(0, len(missing), 30):
+      chunk = missing[i : i + 30]
+      fetched, err = fetch_acts_batch(chunk)
       if err:
-        return "", err
+        return {}, err
       for a_num, msgs in fetched.items():
         st.session_state.act_cache[a_num] = msgs
 
-  blocks = []
+  result = {}
   for a_num in target_acts:
     msgs = get_act_messages(a_num, auto_fetch=False)
     story_msgs = [m for m in msgs if m.get("role") in ("user", "assistant")]
     if not story_msgs:
+      result[a_num] = ""
       continue
     lines = [f"=== 第{a_num}幕 生ログ ==="]
     for m in story_msgs:
       role_label = "真斉" if m.get("role") == "user" else "物語"
-      lines.append(f"{role_label}: {sanitize_for_api(m.get('content', '')).strip()}")
-    blocks.append("\n".join(lines))
+      lines.append(
+          f"{role_label}: {sanitize_for_api(m.get('content', '')).strip()}"
+      )
+    result[a_num] = "\n".join(lines)
 
-  return "\n\n".join(blocks), None
+  return result, None
 
 
 # 4. ページ描画とデータ読み込み
@@ -2201,7 +2203,7 @@ if nav_mode == "📌 世界観・キャラ設定":
       gemini_client,
       calc_usage_cost,
       current_act,
-      collect_recent_acts_for_bootstrap,
+      fetch_acts_texts_for_bootstrap,
       sync_and_save_settings,
   )
 
