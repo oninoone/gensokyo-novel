@@ -254,24 +254,39 @@ def build_factions_txt_block(factions):
   return "\n".join(lines)
 
 
+def bump_factions_widget_rev():
+  """AI側で勢力データを書き換えた直後にウィジェットキー世代を進め、古い画面入力による上書きを防ぐ"""
+  if hasattr(st, "session_state"):
+    st.session_state["factions_widget_rev"] = (
+        int(st.session_state.get("factions_widget_rev", 0) or 0) + 1
+    )
+
+
 def sync_factions_from_session_state(factions):
   """設定画面で編集された勢力・世論ウィジェット値をsession_state.factionsへ同期する"""
+  rev = int(st.session_state.get("factions_widget_rev", 0) or 0)
   for f in factions or []:
     fid = f["id"]
-    if f"fname_{fid}" in st.session_state:
-      f["name"] = str(st.session_state[f"fname_{fid}"] or "").strip()
-    if f"fact_{fid}" in st.session_state:
-      f["active"] = bool(st.session_state[f"fact_{fid}"])
-    if f"fscope_{fid}" in st.session_state:
-      f["scope"] = str(st.session_state[f"fscope_{fid}"] or "").strip()
-    if f"frec_{fid}" in st.session_state:
+    k_name = f"fname_{fid}_v{rev}"
+    k_act = f"fact_{fid}_v{rev}"
+    k_scope = f"fscope_{fid}_v{rev}"
+    k_rec = f"frec_{fid}_v{rev}"
+    k_sent = f"fsent_{fid}_v{rev}"
+    k_rum = f"frum_{fid}_v{rev}"
+    if k_name in st.session_state:
+      f["name"] = str(st.session_state[k_name] or "").strip() or f["name"]
+    if k_act in st.session_state:
+      f["active"] = bool(st.session_state[k_act])
+    if k_scope in st.session_state:
+      f["scope"] = str(st.session_state[k_scope] or "").strip()
+    if k_rec in st.session_state:
       f["recognition"] = (
-          str(st.session_state[f"frec_{fid}"] or "").strip() or "未接触・無認知"
+          str(st.session_state[k_rec] or "").strip() or "未接触・無認知"
       )
-    if f"fsent_{fid}" in st.session_state:
-      f["sentiment"] = str(st.session_state[f"fsent_{fid}"] or "").strip()
-    if f"frum_{fid}" in st.session_state:
-      f["rumors"] = normalize_faction_rumors(st.session_state[f"frum_{fid}"])
+    if k_sent in st.session_state:
+      f["sentiment"] = str(st.session_state[k_sent] or "").strip()
+    if k_rum in st.session_state:
+      f["rumors"] = normalize_faction_rumors(st.session_state[k_rum])
 
 
 STOP_SHORT_WORDS = {
@@ -1068,6 +1083,7 @@ def update_characters_ai_memory_for_act(
 
   # 4. 勢力・世論メモリの差分更新
   faction_updates = parsed.get("faction_updates", [])
+  factions_changed_any = False
   if isinstance(faction_updates, list) and active_factions:
     for item in faction_updates:
       if not isinstance(item, dict):
@@ -1081,6 +1097,9 @@ def update_characters_ai_memory_for_act(
           target_f, item, act_num, story_date=resolved_story_date
       ):
         updated_count += 1
+        factions_changed_any = True
+  if factions_changed_any:
+    bump_factions_widget_rev()
 
   return updated_count, cost_jpy, None
 
@@ -1243,6 +1262,7 @@ def render_factions_section(sync_and_save_fn):
           else:
             st.error(f"⚠️ 追加の保存に失敗しました: {err_add}")
 
+  f_rev = int(st.session_state.get("factions_widget_rev", 0) or 0)
   for idx, fac in enumerate(factions):
     fid = fac["id"]
     rec_short = str(fac.get("recognition", "") or "未接触・無認知").strip()
@@ -1261,29 +1281,29 @@ def render_factions_section(sync_and_save_fn):
         upd_fname = st.text_input(
             "勢力名",
             value=fac["name"],
-            key=f"fname_{fid}",
+            key=f"fname_{fid}_v{f_rev}",
         )
       with f_col2:
         upd_fact = st.checkbox(
             "AI読込",
             value=fac.get("active", True),
-            key=f"fact_{fid}",
+            key=f"fact_{fid}_v{f_rev}",
         )
       upd_scope = st.text_input(
           "参照範囲・情報の伝播ルール（どのキャラが知り得るか）",
           value=fac.get("scope", ""),
-          key=f"fscope_{fid}",
+          key=f"fscope_{fid}_v{f_rev}",
       )
       upd_rec = st.text_input(
           "認知度・通り名",
           value=fac.get("recognition", "未接触・無認知"),
-          key=f"frec_{fid}",
+          key=f"frec_{fid}_v{f_rev}",
       )
       upd_sent = st.text_area(
           "世論・温度感・飢餓感の推移",
           value=fac.get("sentiment", ""),
           height=85,
-          key=f"fsent_{fid}",
+          key=f"fsent_{fid}_v{f_rev}",
       )
       rumors_text_val = "\n".join(rumors_list)
       rumors_h = max(85, min(200, (len(rumors_list) + 2) * 28))
@@ -1291,7 +1311,7 @@ def render_factions_section(sync_and_save_fn):
           f"飛び交う噂・表の動き（1行1件・最大{FACTION_MAX_RUMORS}件）",
           value=rumors_text_val,
           height=rumors_h,
-          key=f"frum_{fid}",
+          key=f"frum_{fid}_v{f_rev}",
           placeholder="未接触・無認知なら空欄のままでOKです（幕締めで自動更新されます）",
       )
 
@@ -1695,6 +1715,8 @@ def render_bootstrap_tool(
               if f_date:
                 f_lookup[fid]["updated_story_date"] = f_date
               upd_f_cnt += 1
+          # ウィジェット世代を進めて、上部の旧入力欄の値で上書きされるのを完全に防ぐ
+          bump_factions_widget_rev()
           ok_fs, err_fs = sync_and_save_fn()
           if ok_fs:
             st.session_state.bootstrap_last_notice = (
