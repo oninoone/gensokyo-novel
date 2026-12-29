@@ -9,12 +9,18 @@ import streamlit as st
 import streamlit.components.v1 as components
 from supabase import create_client
 from ai_memory import (
+    build_factions_prompt_block,
+    build_factions_txt_block,
     has_ai_memory_content,
+    make_default_factions,
     normalize_ai_memory,
     normalize_character,
+    normalize_factions_list,
     normalize_shared_facts,
     render_bootstrap_tool,
     render_character_ai_memory_box,
+    render_factions_section,
+    sync_factions_from_session_state,
     update_characters_ai_memory_for_act,
 )
 from story_prompts import (
@@ -549,22 +555,33 @@ def save_act_row(act_num, act_messages):
   return False, last_err
 
 
-def build_memo_entry(world_text, characters):
+def build_memo_entry(world_text, characters, factions=None):
   clean_chars = []
   for c in characters:
     norm = normalize_character(c)
     if norm["name"]:
       clean_chars.append(norm)
-  if world_text.strip() or clean_chars:
+  if factions is None:
+    raw_factions = st.session_state.get("factions", [])
+  else:
+    raw_factions = factions
+  clean_factions = normalize_factions_list(raw_factions) if raw_factions else []
+  if world_text.strip() or clean_chars or clean_factions:
     payload = json.dumps(
-        {"world": world_text.strip(), "characters": clean_chars},
+        {
+            "world": world_text.strip(),
+            "characters": clean_chars,
+            "factions": clean_factions,
+        },
         ensure_ascii=False,
     )
     return {"role": "memo", "content": payload, "act": -1}
   return None
 
 
-def save_main_row(summaries, world_text, characters, allow_empty=False):
+def save_main_row(
+    summaries, world_text, characters, allow_empty=False, factions=None
+):
   """親レコード（main_story：要約＋設定メモのみ）を保存"""
   if st.session_state.get("db_load_failed", False) and not allow_empty:
     err_msg = "初回DB読込に失敗しているため、既存データ保護のため保存を停止しました。"
@@ -574,13 +591,16 @@ def save_main_row(summaries, world_text, characters, allow_empty=False):
   clean_summaries = strip_null_chars(summaries)
   if st.session_state.storage_mode == "split":
     main_msgs = []
-    memo_entry = build_memo_entry(world_text, characters)
+    memo_entry = build_memo_entry(world_text, characters, factions=factions)
     if memo_entry:
       main_msgs.append(memo_entry)
     main_msgs.append(make_meta_entry())
   else:
     main_msgs = save_structured_memo(
-        st.session_state.legacy_messages, world_text, characters
+        st.session_state.legacy_messages,
+        world_text,
+        characters,
+        factions=factions,
     )
     st.session_state.legacy_messages = main_msgs
 
@@ -794,7 +814,7 @@ def export_full_backup_json():
 # ==============================================================================
 # 2.5. AI共有用テキストファイル（5種）生成ヘルパー
 # ==============================================================================
-def build_settings_txt(world_text, characters):
+def build_settings_txt(world_text, characters, factions=None):
   """① 世界観・キャラクター関係性設定のプレーンテキスト生成"""
   lines = ["=== 幻想郷 真斉幻想禄：世界観・キャラクター設定 ===", ""]
   lines.append("【世界観・大目標・契約・情勢メモ】")
@@ -830,6 +850,13 @@ def build_settings_txt(world_text, characters):
       s_facts = normalize_shared_facts(c.get("shared_facts"))
       if s_facts:
         lines.append(f"  └ 共有事実・約束：{' / '.join(s_facts)}")
+
+  fac_txt = build_factions_txt_block(
+      st.session_state.get("factions", []) if factions is None else factions
+  )
+  if fac_txt:
+    lines.append("")
+    lines.append(fac_txt)
 
   return "\n".join(lines).strip() + "\n"
 
@@ -1065,7 +1092,7 @@ def parse_legacy_memo(raw_text):
 
 
 def get_structured_memo(messages):
-  """messagesから構造化済み設定（世界観テキスト, キャラリスト）を取り出す"""
+  """messagesから構造化済み設定（世界観テキスト, キャラリスト, 勢力リスト）を取り出す"""
   raw_content = ""
   for m in messages:
     if m.get("act") == -1 and m.get("role") == "memo":
@@ -1073,26 +1100,33 @@ def get_structured_memo(messages):
       break
 
   if not raw_content:
-    return "", []
+    return "", [], make_default_factions()
 
   try:
     data = json.loads(raw_content)
-    if isinstance(data, dict) and ("world" in data or "characters" in data):
+    if isinstance(data, dict) and (
+        "world" in data or "characters" in data or "factions" in data
+    ):
       raw_chars = data.get("characters", [])
       chars = [normalize_character(c) for c in raw_chars if isinstance(c, dict)]
-      return data.get("world", ""), chars
+      if "factions" in data and isinstance(data["factions"], list) and data["factions"]:
+        factions = normalize_factions_list(data["factions"])
+      else:
+        factions = make_default_factions()
+      return data.get("world", ""), chars, factions
   except Exception:
     pass
 
-  return parse_legacy_memo(raw_content)
+  w_text, chars = parse_legacy_memo(raw_content)
+  return w_text, chars, make_default_factions()
 
 
-def save_structured_memo(messages, world_text, characters):
-  """世界観テキストとキャラリストをJSON化してmessagesに格納する（レガシー互換用）"""
+def save_structured_memo(messages, world_text, characters, factions=None):
+  """世界観テキスト・キャラリスト・勢力リストをJSON化してmessagesに格納する（レガシー互換用）"""
   filtered = [
       m for m in messages if not (m.get("act") == -1 and m.get("role") == "memo")
   ]
-  memo_entry = build_memo_entry(world_text, characters)
+  memo_entry = build_memo_entry(world_text, characters, factions=factions)
   if memo_entry:
     filtered.insert(0, memo_entry)
   return filtered
@@ -1116,6 +1150,8 @@ def sync_and_save_settings():
           st.session_state[f"cfacts_{cid}"]
       )
 
+  sync_factions_from_session_state(st.session_state.get("factions", []))
+
   return save_main_row(
       st.session_state.summaries,
       st.session_state.world_text,
@@ -1123,7 +1159,7 @@ def sync_and_save_settings():
   )
 
 
-def build_prompt_memo_text(world_text, characters, include_ai_memory=True):
+def build_prompt_memo_text(world_text, characters, include_ai_memory=True, factions=None):
   """AIに送信する形式に組み立てる（手動の芯＋AI自律内面メモリの2層構造）"""
   parts = []
   if world_text.strip():
@@ -1153,6 +1189,11 @@ def build_prompt_memo_text(world_text, characters, include_ai_memory=True):
             )
       char_blocks.append("\n".join(block_lines))
     parts.append("\n".join(char_blocks))
+  fac_block = build_factions_prompt_block(
+      st.session_state.get("factions", []) if factions is None else factions
+  )
+  if fac_block:
+    parts.append(fac_block)
   return "\n\n".join(parts)
 
 
@@ -1378,9 +1419,10 @@ if "storage_initialized" not in st.session_state:
   st.session_state.db_load_failed = bool(load_err)
   st.session_state.db_load_error = load_err
 
-  w_text, chars = get_structured_memo(db_main_msgs)
+  w_text, chars, facs = get_structured_memo(db_main_msgs)
   st.session_state.world_text = w_text
   st.session_state.characters = chars
+  st.session_state.factions = facs
 
   mode = detect_storage_mode(db_main_msgs)
   st.session_state.storage_mode = mode
@@ -1447,6 +1489,8 @@ if "ai_memory_reveal_states" not in st.session_state:
   st.session_state.ai_memory_reveal_states = {}
 if "bootstrap_preview_results" not in st.session_state:
   st.session_state.bootstrap_preview_results = None
+if "factions" not in st.session_state:
+  st.session_state.factions = make_default_factions()
 
 current_act = len(st.session_state.summaries) + 1
 current_act_messages = get_act_messages(current_act, auto_fetch=True)
@@ -1971,11 +2015,12 @@ with st.sidebar:
       st.session_state.summaries = []
       st.session_state.legacy_messages = []
       st.session_state.act_cache = {1: []}
-      ok, err = save_main_row([], "", [], allow_empty=True)
+      ok, err = save_main_row([], "", [], allow_empty=True, factions=[])
       if ok:
         clear_prepared_exports()
         st.session_state.world_text = ""
         st.session_state.characters = []
+        st.session_state.factions = make_default_factions()
         st.session_state.selected_act = None
         st.session_state.just_finished_act = False
         st.session_state.turns_since_secret_event = 3
@@ -2090,6 +2135,9 @@ if nav_mode == "📌 世界観・キャラ設定":
       label_visibility="collapsed",
       placeholder="大目標、種族ごとの感情の法則、勢力間の契約、現在の裏での動きなどを自由に記入してください。",
   )
+
+  st.markdown("---")
+  render_factions_section(sync_and_save_settings)
 
   st.markdown("---")
   st.subheader(
@@ -2760,6 +2808,7 @@ else:
                   new_summary,
                   st.session_state.characters,
                   st.session_state.world_text,
+                  factions=st.session_state.factions,
               )
             except Exception:
               mem_cost = 0.0

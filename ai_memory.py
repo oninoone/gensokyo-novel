@@ -13,6 +13,266 @@ from story_prompts import (
 AI_MEMORY_MAX_ANCHORS = 10
 AI_MEMORY_MAX_HISTORY = 5
 SHARED_FACTS_MAX_ITEMS = 12
+FACTION_MAX_RUMORS = 5
+
+DEFAULT_FACTIONS_TEMPLATE = [
+    {
+        "id": "human_village",
+        "name": "人間の里（一般の里人・町衆）",
+        "scope": "人間の里の住民・町衆・鯢呑亭の客など。里人は『妖怪の飢餓』や『大結界の真実』を一切知らず、純粋に恐怖・畏怖・お祭りの熱狂・商売の賑わい・治安への不安だけで反応する。人里の噂は新聞や酒場・行商経由で外部へも断片的に漏れやすい。",
+        "recognition": "未接触・無認知（噂：なし／名前：不知／顔：不明）",
+        "sentiment": "真斉の存在はまだ広く知られていない。",
+        "rumors": [],
+        "active": True,
+    },
+    {
+        "id": "tengu_society",
+        "name": "妖怪の山・天狗社会",
+        "scope": "妖怪の山の天狗たち（大天狗・鴉天狗・白狼天狗など）。縦社会で上層部・担当記者と一般の哨戒天狗や末端記者では情報に大きなギャップがある。公式報道は事実ベースだが断片的で、真斉の素性や裏の動機までは末端に共有されていない。",
+        "recognition": "未接触・無認知（噂：なし／名前：不知／顔：不明）",
+        "sentiment": "真斉の存在はまだ組織全体には広まっていない。",
+        "rumors": [],
+        "active": True,
+    },
+    {
+        "id": "kappa_guild",
+        "name": "妖怪の山・河童（技術者組合）",
+        "scope": "玄武の沢など妖怪の山の河童たち。実利と技術・商売に敏感で、守矢神社のインフラ案件や山の噂は入ってきやすいが、直接関わった技術者以外には詳しく伝わっておらず他勢力の内情にも疎い。",
+        "recognition": "未接触・無認知（噂：なし／名前：不知／顔：不明）",
+        "sentiment": "真斉の存在はまだ組合全体には知られていない。",
+        "rumors": [],
+        "active": True,
+    },
+    {
+        "id": "animal_realm",
+        "name": "畜生界・鬼傑組",
+        "scope": "畜生界の鬼傑組の組長・幹部・組員たち。地上の情報は組の使いや諜報経由でのみ断片的に届く。畜生界の他組（勁牙組・剛欲同盟など）は鬼傑組の不審な動きをうっすら察知する程度で真斉の存在自体は原則未認知。一般の地上住民も畜生界の内部事情を知らない。",
+        "recognition": "未接触・無認知（噂：なし／名前：不知／顔：不明）",
+        "sentiment": "鬼傑組全体としてはまだ様子見・未認知。",
+        "rumors": [],
+        "active": True,
+    },
+    {
+        "id": "former_hell",
+        "name": "旧地獄・地底社会",
+        "scope": "地霊殿および旧都の鬼・地底妖怪たち。地上とは合意の上で棲み分けており、地上の噂は旧都へ出入りする鬼や使い魔経由で限定的・断片的に伝わる（口づてのため多少尾ひれがつくことはある）。",
+        "recognition": "未接触・無認知（噂：なし／名前：不知／顔：不明）",
+        "sentiment": "旧都の一般妖怪にはまだ知られていない。",
+        "rumors": [],
+        "active": True,
+    },
+    {
+        "id": "general_youkai",
+        "name": "人里・闘技場周辺の妖怪たち（興行圏の野良妖怪）",
+        "scope": "鯢呑亭や特設闘技場の噂が届く範囲にいて、人里の人間への『畏怖の減少（飢餓）』を肌で感じている中堅〜下級の周辺妖怪たち（※霧の湖の妖精や、竹林・魔法の森などの単独行動妖怪とは別枠）。",
+        "recognition": "未接触・無認知（噂：なし／名前：不知／顔：不明）",
+        "sentiment": "スペルカードルール普及による緩やかな飢餓感の中にいる。",
+        "rumors": [],
+        "active": True,
+    },
+    {
+        "id": "eientei",
+        "name": "永遠亭（迷いの竹林）",
+        "scope": "迷いの竹林の永遠亭（月の民・薬師・妖怪兎など）。外部と距離を置く閉鎖的な環境で、他勢力の噂は薬売りの兎が持ち帰る断片程度しか届かない（※主要4名全員と個別メモリが育ったらAI読込OFFで個人枠へ統合可）。",
+        "recognition": "未接触・無認知（噂：なし／名前：不知／顔：不明）",
+        "sentiment": "真斉の存在はほぼ知られておらず無関心。",
+        "rumors": [],
+        "active": True,
+    },
+    {
+        "id": "myouren_temple",
+        "name": "命蓮寺（妖怪の寺）",
+        "scope": "人里近くに建つ妖怪の寺・命蓮寺の僧侶や妖怪たち。人里の信仰や人妖共存の空気に敏感だが、直接接触のない相手の事情までは知らない。",
+        "recognition": "未接触・無認知（噂：なし／名前：不知／顔：不明）",
+        "sentiment": "真斉とは未接触で存在を認知していない。",
+        "rumors": [],
+        "active": True,
+    },
+    {
+        "id": "divine_spirit_mausoleum",
+        "name": "神霊廟（道教・仙人勢力）",
+        "scope": "仙界・神霊廟の道士や仙人たち。人里からの信仰を集める立場にあり、里の空気の変化には関心を持つが、未接触の人物や他勢力の内情までは把握していない。",
+        "recognition": "未接触・無認知（噂：なし／名前：不知／顔：不明）",
+        "sentiment": "真斉とは未接触で存在を認知していない。",
+        "rumors": [],
+        "active": True,
+    },
+]
+
+
+def normalize_faction_rumors(raw_rumors):
+  if not raw_rumors:
+    return []
+  if isinstance(raw_rumors, str):
+    items = [line.strip() for line in raw_rumors.splitlines() if line.strip()]
+  elif isinstance(raw_rumors, list):
+    items = [str(x).strip() for x in raw_rumors if str(x).strip()]
+  else:
+    return []
+  cleaned = []
+  seen = set()
+  for it in items:
+    s = re.sub(r"^[・•\-\*●○◆◇\s]+", "", it).strip()
+    if not s or s in seen:
+      continue
+    seen.add(s)
+    cleaned.append(s)
+    if len(cleaned) >= FACTION_MAX_RUMORS:
+      break
+  return cleaned
+
+
+def normalize_faction(f):
+  if not isinstance(f, dict):
+    return {
+        "id": uuid.uuid4().hex[:8],
+        "name": "",
+        "scope": "",
+        "recognition": "未接触・無認知",
+        "sentiment": "",
+        "rumors": [],
+        "active": True,
+        "updated_act": 0,
+        "updated_story_date": "",
+    }
+  try:
+    updated_act = int(f.get("updated_act", 0) or 0)
+  except (TypeError, ValueError):
+    updated_act = 0
+  return {
+      "id": str(f.get("id") or uuid.uuid4().hex[:8]).strip(),
+      "name": str(f.get("name", "") or "").strip(),
+      "scope": str(f.get("scope", "") or "").strip(),
+      "recognition": str(f.get("recognition", "") or "").strip() or "未接触・無認知",
+      "sentiment": str(f.get("sentiment", "") or "").strip(),
+      "rumors": normalize_faction_rumors(f.get("rumors")),
+      "active": bool(f.get("active", True)),
+      "updated_act": updated_act,
+      "updated_story_date": str(f.get("updated_story_date", "") or "").strip(),
+  }
+
+
+def make_default_factions():
+  return [normalize_faction(dict(item)) for item in DEFAULT_FACTIONS_TEMPLATE]
+
+
+def normalize_factions_list(raw_factions):
+  if not isinstance(raw_factions, list):
+    return make_default_factions()
+  cleaned = []
+  seen_ids = set()
+  for f in raw_factions:
+    if not isinstance(f, dict):
+      continue
+    norm = normalize_faction(f)
+    if not norm["name"]:
+      continue
+    if norm["id"] in seen_ids:
+      norm["id"] = uuid.uuid4().hex[:8]
+    seen_ids.add(norm["id"])
+    cleaned.append(norm)
+  return cleaned
+
+
+def apply_faction_update(faction_obj, incoming_dict, act_num, story_date=""):
+  """勢力・世論メモリを安全に差分更新する"""
+  if not isinstance(incoming_dict, dict):
+    return False
+  new_rec = str(incoming_dict.get("recognition", "") or "").strip()
+  new_sent = str(incoming_dict.get("sentiment", "") or "").strip()
+  has_rumors = "rumors" in incoming_dict
+  new_rumors = (
+      normalize_faction_rumors(incoming_dict.get("rumors"))
+      if has_rumors
+      else normalize_faction_rumors(faction_obj.get("rumors"))
+  )
+
+  curr_rec = str(faction_obj.get("recognition", "") or "").strip()
+  curr_sent = str(faction_obj.get("sentiment", "") or "").strip()
+  curr_rumors = normalize_faction_rumors(faction_obj.get("rumors"))
+
+  final_rec = new_rec or curr_rec or "未接触・無認知"
+  final_sent = new_sent or curr_sent
+
+  if final_rec == curr_rec and final_sent == curr_sent and new_rumors == curr_rumors:
+    return False
+
+  faction_obj["recognition"] = final_rec
+  faction_obj["sentiment"] = final_sent
+  faction_obj["rumors"] = new_rumors
+  faction_obj["updated_act"] = int(act_num)
+  if story_date:
+    faction_obj["updated_story_date"] = str(story_date).strip()
+  return True
+
+
+def build_factions_prompt_block(factions):
+  """AIへ送信する『勢力・世論・評判』ブロックを組み立てる（参照範囲を明示）"""
+  active_factions = [
+      normalize_faction(f)
+      for f in (factions or [])
+      if f.get("active", True) and str(f.get("name", "") or "").strip()
+  ]
+  if not active_factions:
+    return ""
+  lines = [
+      "【勢力・世論・評判（原則として当該勢力・現地のみ直接参照可／噂・名前・顔の3段階と上層部・末端の差を厳守／公式報道は断片的事実、口づてのみ多少の尾ひれあり）】"
+  ]
+  for f in active_factions:
+    scope_tag = f"（参照範囲：{f['scope']}）" if f["scope"] else ""
+    lines.append(f"・{f['name']}{scope_tag}")
+    lines.append(f"  └ 認知度・通り名：{f['recognition']}")
+    if f["sentiment"]:
+      lines.append(f"  └ 世論・温度感：{f['sentiment']}")
+    if f["rumors"]:
+      lines.append(f"  └ 飛び交う噂・動き：{' / '.join(f['rumors'])}")
+  return "\n".join(lines)
+
+
+def build_factions_txt_block(factions):
+  """AI共有用設定テキスト出力に添える公開・勢力世論ブロック"""
+  all_f = [normalize_faction(f) for f in (factions or []) if str(f.get("name", "") or "").strip()]
+  if not all_f:
+    return ""
+  active_f = [f for f in all_f if f.get("active", True)]
+  inactive_f = [f for f in all_f if not f.get("active", True)]
+  lines = [f"【勢力・世論・評判（AI読込ON：{len(active_f)}勢力）】"]
+  if active_f:
+    for f in active_f:
+      lines.append(f"・{f['name']}（認知度：{f['recognition']}）")
+      if f["sentiment"]:
+        lines.append(f"  └ 世論・温度感：{f['sentiment']}")
+      if f["rumors"]:
+        lines.append(f"  └ 飛び交う噂・動き：{' / '.join(f['rumors'])}")
+  else:
+    lines.append("（なし）")
+  if inactive_f:
+    lines.append("")
+    lines.append(f"【勢力・世論・評判（現在AI読込OFF：{len(inactive_f)}勢力）】")
+    for f in inactive_f:
+      lines.append(f"・{f['name']}（認知度：{f['recognition']}）")
+  return "\n".join(lines)
+
+
+def sync_factions_from_session_state(factions):
+  """設定画面で編集された勢力・世論ウィジェット値をsession_state.factionsへ同期する"""
+  for f in factions or []:
+    fid = f["id"]
+    if f"fname_{fid}" in st.session_state:
+      f["name"] = str(st.session_state[f"fname_{fid}"] or "").strip()
+    if f"fact_{fid}" in st.session_state:
+      f["active"] = bool(st.session_state[f"fact_{fid}"])
+    if f"fscope_{fid}" in st.session_state:
+      f["scope"] = str(st.session_state[f"fscope_{fid}"] or "").strip()
+    if f"frec_{fid}" in st.session_state:
+      f["recognition"] = (
+          str(st.session_state[f"frec_{fid}"] or "").strip() or "未接触・無認知"
+      )
+    if f"fsent_{fid}" in st.session_state:
+      f["sentiment"] = str(st.session_state[f"fsent_{fid}"] or "").strip()
+    if f"frum_{fid}" in st.session_state:
+      f["rumors"] = normalize_faction_rumors(st.session_state[f"frum_{fid}"])
+
 
 STOP_SHORT_WORDS = {
     "真斉",
@@ -502,8 +762,9 @@ def update_characters_ai_memory_for_act(
     act_summary,
     characters,
     world_text="",
+    factions=None,
 ):
-  """幕締め時に裏で (1)登場キャラの内面＆公開事実更新 (2)新規対面キャラの原作準拠枠生成 (3)視界外キャラの裏時間進行を行う"""
+  """幕締め時に裏で (1)登場キャラの内面＆公開事実更新 (2)新規対面キャラの原作準拠枠生成 (3)視界外キャラの裏時間進行 (4)勢力・世論メモリ更新を行う"""
   if not raw_messages:
     return 0, 0.0, None
 
@@ -585,11 +846,29 @@ def update_characters_ai_memory_for_act(
 
   world_hint = sanitize_for_api(world_text.strip())[:1400] if world_text else ""
 
+  active_factions = [
+      f for f in (factions or []) if f.get("active", True) and str(f.get("name", "") or "").strip()
+  ]
+  faction_by_id = {f["id"]: f for f in active_factions}
+  faction_by_name = {f["name"].strip(): f for f in active_factions}
+  factions_payload = [
+      {
+          "id": f["id"],
+          "name": f["name"].strip(),
+          "scope": sanitize_for_api(f.get("scope", "")).strip(),
+          "recognition": sanitize_for_api(f.get("recognition", "")).strip(),
+          "sentiment": sanitize_for_api(f.get("sentiment", "")).strip(),
+          "rumors": [sanitize_for_api(r) for r in normalize_faction_rumors(f.get("rumors"))],
+      }
+      for f in active_factions
+  ]
+
   prompt = f"""あなたは東方Project二次創作長編群像劇『真斉幻想禄』の裏方記録官です。
-第{act_num}幕のやり取りを踏まえ、以下3点の更新をJSON形式で出力してください。
+第{act_num}幕のやり取りを踏まえ、以下4点の更新をJSON形式で出力してください。
 (1) 登場・関与した既存キャラクターの内面メモリ（`ai_memory`）と公開客観事実メモ（`shared_facts`）の差分更新
 (2) この幕で真斉と新たに対面した未登録キャラクターの自動枠作成（原作準拠の性格の芯を含む）
 (3) 作中で十分な時間が経過していた場合のみ、真斉の視界の外で進行中の案件を持つ未登場キャラの小さな水面下進捗（`offscreen_updates`）
+(4) 勢力・世論・評判（`faction_updates`）の差分更新（実際に認知・世論・噂に変化があった勢力のみ）
 
 【最重要ルール：迎合バイアスの徹底排除】
 1. **根拠のない好意・デレの禁止**：今回の幕のログに明確な裏付けがない「急な信頼」「勝手な好意・恋愛感情の補完」「安易な軟化」を固く禁じる。
@@ -624,6 +903,15 @@ def update_characters_ai_memory_for_act(
      - 1幕が30分〜2時間程度しか進んでいない場合や、特に動く根拠が薄い場合は必ず空配列 `[]` にすること。
      - 真斉のいない裏で**勝手に大事件を起こしたり、真斉との約束や重要イベントを無断で完結させたりすることは厳禁**。あくまで「準備が一歩進んだ」「当事者間で文をやり取りした」「少し日が空いて気になり始めた」程度の現実的で地味な進捗に留めること。
      - 裏での動きはブラインドの内面（`impression` / `agenda` / `anchors`）のみ更新し、表の `shared_facts` には絶対に含めないこと。
+
+【勢力・世論・評判の差分更新（faction_updates：情報の説得力と時間経過を厳守）】
+9. 今回の幕での出来事（人里への訪問・弾き語り・新聞報道・闘技場の開催・勢力幹部との商談・噂の自然な伝播など）により、認知度・世論・噂に実質的な変化があった勢力だけを `faction_updates` に含めること。変化のない勢力は絶対に更新せず、該当がなければ空配列 `[]` にすること。
+   - **認知度の3段階分離（噂・名前・顔）**：`recognition` には必ず「噂／名前／顔」のどこまで知られているかを明記すること（例：`噂：闘技場の裏に紅魔館と繋がる人間がいる／名前：不知／顔：不明（鯢呑亭の常連のみ顔見知り）`）。また天狗や鬼傑組など組織勢力は**上層部と末端の認知ギャップ**も明確に書き分けること。
+   - **未接触・無認知の維持**：直接の接点も自然な情報伝播経路（新聞号外・大騒ぎ等）もない未接触勢力に、勝手に真斉の噂を届かせてはいけない。
+   - **伝播ルートの塩梅**：『文々。新聞』等の公式報道ルートは**事実ベースだが断片的**（真斉の素性や裏の動機までは伝わらない）とし、過度なデマ捏造は避けること。酒場・行商・口づての噂のみ、多少尾ひれや主観が混じる程度に留めること。
+   - **里人の無知の厳守**：人間の里の世論・噂には「妖怪の飢餓」「大結界の真実」など里人が絶対に知らない真意を一切混ぜず、純粋な恐怖・畏怖・熱狂・商売の賑わい・治安への不安だけで記録すること。
+   - **噂の鮮度と「日常の慣れ」**：作中で数日〜数週間以上のまとまった時間が経過し新たな興行や騒ぎがなければ、人里や周辺妖怪の熱狂・畏怖が少しずつ冷めて「日常の慣れ」へ向かう推移も自然に反映してよい（※数十分〜数時間しか進んでいない幕では冷まさないこと）。
+   - `faction_updates` は設定画面で表に表示されるため、特定個人の秘密や未発表の極秘カード等のネタバレは絶対に混ぜず、その勢力全体の「公の空気・噂・認知」だけを書くこと。
 
 【文字量と文体】
 - `impression`：今の真斉に対する率直な印象・距離感（60〜120文字目安）
@@ -661,6 +949,15 @@ def update_characters_ai_memory_for_act(
       "agenda": "...",
       "anchors": ["...", "..."]
     }}
+  ],
+  "faction_updates": [
+    {{
+      "id": "変化のあった勢力のid",
+      "name": "勢力名",
+      "recognition": "噂・名前・顔の3段階と上層部/末端差（例：噂：闘技場の裏の人間／名前：不知／顔：不明 など）",
+      "sentiment": "世論・温度感・妖怪の飢餓感の推移（50〜110文字目安）",
+      "rumors": ["その勢力内で飛び交う噂・表の動き（最大5件、各25〜70文字）"]
+    }}
   ]
 }}
 
@@ -678,6 +975,9 @@ def update_characters_ai_memory_for_act(
 
 【視界外の待機キャラクター（進行中の約束・思惑がある人物のみ抜粋）】
 {json.dumps(offscreen_payload, ensure_ascii=False, indent=2)}
+
+【現在の勢力・世論・評判（変化があった勢力のみ faction_updates へ出力）】
+{json.dumps(factions_payload, ensure_ascii=False, indent=2)}
 
 【第{act_num}幕の要約】
 {safe_summary}
@@ -766,7 +1066,241 @@ def update_characters_ai_memory_for_act(
       ):
         updated_count += 1
 
+  # 4. 勢力・世論メモリの差分更新
+  faction_updates = parsed.get("faction_updates", [])
+  if isinstance(faction_updates, list) and active_factions:
+    for item in faction_updates:
+      if not isinstance(item, dict):
+        continue
+      fid = str(item.get("id", "") or "").strip()
+      fname = str(item.get("name", "") or "").strip()
+      target_f = faction_by_id.get(fid) or faction_by_name.get(fname)
+      if not target_f:
+        continue
+      if apply_faction_update(
+          target_f, item, act_num, story_date=resolved_story_date
+      ):
+        updated_count += 1
+
   return updated_count, cost_jpy, None
+
+
+def bootstrap_factions_from_summaries(
+    gemini_client,
+    calc_usage_cost_fn,
+    factions,
+    summaries,
+    world_text,
+    current_act,
+):
+  """全幕の要約から、各勢力の現在の認知度・世論・噂（未接触・無認知含む）を一括構築する"""
+  target_factions = [
+      f for f in (factions or []) if f.get("active", True) and str(f.get("name", "") or "").strip()
+  ]
+  if not target_factions:
+    return {}, "", 0.0, None
+
+  summaries_lines = []
+  for idx, s in enumerate(summaries, start=1):
+    summaries_lines.append(f"[第{idx}幕]\n{sanitize_for_api(s).strip()}")
+  all_summaries_text = (
+      "\n---\n".join(summaries_lines)
+      if summaries_lines
+      else "（要約はまだありません）"
+  )
+  world_hint = sanitize_for_api(world_text.strip())[:1800] if world_text else ""
+
+  f_specs = [
+      {
+          "id": f["id"],
+          "name": f["name"].strip(),
+          "scope": sanitize_for_api(f.get("scope", "")).strip(),
+      }
+      for f in target_factions
+  ]
+
+  prompt = f"""あなたは東方Project二次創作長編群像劇『真斉幻想禄』の世界情勢記録官です。
+これまでの全幕の要約（第1〜{max(1, len(summaries))}幕）をもとに、指定された各勢力における「現在（第{current_act}幕時点）の真斉・闘技場に対する認知度・世論・飛び交う噂」をリアリティ重視で初回構築してください。
+
+【最重要ルール：情報の非対称性と説得力の厳守】
+1. **未接触・無認知を大切に守る**：
+   - 劇中でまだ直接接触しておらず、大々的な接点もない勢力（命蓮寺、神霊廟、門前で一度すれ違っただけの永遠亭など）に対して、無理に真斉の評判や詳しい噂を捏造しないこと。
+   - 本当に接点がない勢力は、素直に `recognition` を `未接触・無認知（噂：なし／名前：不知／顔：不明）`（あるいは『噂：闘技場の噂が薄く届いた程度／名前：不知／顔：不明』）とし、過度な認知を絶対に与えないこと。
+2. **認知度の3段階分離（噂・名前・顔）と「上層部と末端・他派閥のギャップ」**：
+   - すべての勢力の `recognition` で「噂／名前／顔」のどこまで割れているかを明記すること（例：人間の里なら『噂：紅魔館の背後にいる謎の興行師／名前：不知／顔：不明（鯢呑亭の常連の一部だけ顔見知り）』）。
+   - 天狗社会は「上層部（龍や文など担当記者）は名前・顔・理念まで把握しているが、一般の哨戒天狗や末端記者は断片的な噂程度」、河童は「にとり等関わった一部以外は無関心」、鬼傑組は「組長・美天など幹部筋は注目しているが、畜生界の他組は真斉を未認知」といった**組織内部の格差**を正確に描くこと。
+3. **伝播ルートの塩梅と「人間の里の無知」の厳守**：
+   - 『文々。新聞』等の公式報道は**事実ベースだが断片的**とし、コントのような過度なデマ捏造は避けること（酒場・行商の口づての噂のみ多少尾ひれがつく程度）。
+   - **人間の里の世論・噂には「妖怪の飢餓」「大結界の真実」など里人が知り得ない前提を一切混ぜないこと**。里人は純粋に恐怖・畏怖・お祭りの熱狂・商売の賑わい・治安への不安だけで反応する。
+4. **ネタバレ・未発表情報・個人秘密の混入禁止**：
+   - 特定個人だけが知っている秘密（菫子の外の世界の秘密、こいしの無意識の錨、さとりの読心など）や、公式未発表の次期対戦カード（天子 vs 紫など）は絶対に勢力メモリへ混ぜないこと。
+5. **文字量と形式**：
+   - `recognition`：噂・名前・顔の3段階と上層部/末端差（25〜80文字目安。未接触なら「未接触・無認知」を明記）
+   - `sentiment`：現在の世論・空気感・（周辺妖怪など妖怪勢力なら）飢餓感の推移（50〜110文字目安）
+   - `rumors`：その勢力内で飛び交う具体的な噂や表の動き（文字列の配列、0〜5件、各25〜70文字目安。未接触・無認知なら0〜1件で可）
+
+【出力JSONスキーマ（これ以外のキーや説明文は出力しないこと）】
+{{
+  "latest_story_date": "最新幕時点の作中日時（分かれば例：如月八日 09:00、不明なら空文字）",
+  "factions": [
+    {{
+      "id": "対象勢力のid",
+      "name": "勢力名",
+      "recognition": "...",
+      "sentiment": "...",
+      "rumors": ["...", "..."]
+    }}
+  ]
+}}
+
+【世界観の前提】
+{world_hint}
+
+【構築対象の勢力一覧】
+{json.dumps(f_specs, ensure_ascii=False, indent=2)}
+
+【これまでの歴史（全幕の要約）】
+{all_summaries_text}
+"""
+
+  parsed, cost_jpy, err = call_helium_json(
+      gemini_client, calc_usage_cost_fn, prompt, thinking_level="medium"
+  )
+  if err or not parsed:
+    return {}, "", cost_jpy, err
+
+  latest_date = str(parsed.get("latest_story_date", "") or "").strip()
+  items = parsed.get("factions", [])
+  if not isinstance(items, list):
+    return {}, latest_date, cost_jpy, "factions配列が見つかりませんでした"
+
+  by_id = {f["id"]: f for f in target_factions}
+  by_name = {f["name"].strip(): f for f in target_factions}
+  results = {}
+  for item in items:
+    if not isinstance(item, dict):
+      continue
+    fid = str(item.get("id", "") or "").strip()
+    fname = str(item.get("name", "") or "").strip()
+    matched = by_id.get(fid) or by_name.get(fname)
+    if matched:
+      results[matched["id"]] = item
+
+  return results, latest_date, cost_jpy, None
+
+
+def render_factions_section(sync_and_save_fn):
+  """設定画面の『勢力・世論・評判』セクション（公開・編集可能・新規勢力追加可）を描画する"""
+  factions = st.session_state.get("factions", [])
+  active_cnt = sum(1 for f in factions if f.get("active", True))
+  total_cnt = len(factions)
+
+  st.subheader(
+      f"🏘️ 勢力・世論・評判（読込中: {active_cnt}/{total_cnt}勢力）"
+  )
+  st.caption(
+      "💡 人里や各勢力からの認知度・世論・噂です（表の評判なので常時閲覧・手動編集OK／幕締めでも自動更新されます）。"
+      "プロンプト側で『当該勢力・現地のみ直接参照可（噂・名前・顔の3段階＋上層部/末端差を厳守）、公式報道は断片的事実・口づてのみ多少の尾ひれ』と厳格に制御しています。"
+  )
+
+  with st.expander("➕ 新しい勢力を追加する", expanded=False):
+    with st.form("add_faction_form", clear_on_submit=True):
+      new_f_name = st.text_input(
+          "勢力名",
+          placeholder="例：香霖堂・魔法の森の周辺 / 輝針城勢力 など",
+      )
+      new_f_scope = st.text_input(
+          "参照範囲・情報の伝播ルール",
+          placeholder="例：魔法の森周辺の住人や道具屋。人里からの噂は行商や魔理沙経由で断片的に届く。",
+      )
+      new_f_rec = st.text_input(
+          "初期の認知度・通り名",
+          value="未接触・無認知（噂：なし／名前：不知／顔：不明）",
+      )
+      new_f_sent = st.text_area(
+          "初期の世論・温度感",
+          value="真斉とは未接触で存在を認知していない。",
+          height=75,
+      )
+      if st.form_submit_button("勢力リストに追加", use_container_width=True):
+        if new_f_name.strip():
+          new_fid = uuid.uuid4().hex[:8]
+          st.session_state.factions.append(
+              normalize_faction({
+                  "id": new_fid,
+                  "name": new_f_name.strip(),
+                  "scope": new_f_scope.strip(),
+                  "recognition": new_f_rec.strip() or "未接触・無認知",
+                  "sentiment": new_f_sent.strip(),
+                  "rumors": [],
+                  "active": True,
+              })
+          )
+          ok_add, err_add = sync_and_save_fn()
+          if ok_add:
+            st.toast(f"✨ 勢力『{new_f_name.strip()}』を追加＆保存しました！")
+            st.rerun()
+          else:
+            st.error(f"⚠️ 追加の保存に失敗しました: {err_add}")
+
+  for idx, fac in enumerate(factions):
+    fid = fac["id"]
+    rec_short = str(fac.get("recognition", "") or "未接触・無認知").strip()
+    if len(rec_short) > 26:
+      rec_short = rec_short[:26] + "…"
+    rumors_list = normalize_faction_rumors(fac.get("rumors"))
+    act_tag = f" / 第{fac.get('updated_act', 0)}幕更新" if fac.get("updated_act", 0) > 0 else ""
+    status_icon = "🟢" if fac.get("active", True) else "⚪"
+
+    with st.expander(
+        f"{status_icon} {fac['name']} — 【{rec_short}】（噂{len(rumors_list)}件{act_tag}）",
+        expanded=False,
+    ):
+      f_col1, f_col2 = st.columns([4, 1])
+      with f_col1:
+        upd_fname = st.text_input(
+            "勢力名",
+            value=fac["name"],
+            key=f"fname_{fid}",
+        )
+      with f_col2:
+        upd_fact = st.checkbox(
+            "AI読込",
+            value=fac.get("active", True),
+            key=f"fact_{fid}",
+        )
+      upd_scope = st.text_input(
+          "参照範囲・情報の伝播ルール（どのキャラが知り得るか）",
+          value=fac.get("scope", ""),
+          key=f"fscope_{fid}",
+      )
+      upd_rec = st.text_input(
+          "認知度・通り名",
+          value=fac.get("recognition", "未接触・無認知"),
+          key=f"frec_{fid}",
+      )
+      upd_sent = st.text_area(
+          "世論・温度感・飢餓感の推移",
+          value=fac.get("sentiment", ""),
+          height=85,
+          key=f"fsent_{fid}",
+      )
+      rumors_text_val = "\n".join(rumors_list)
+      rumors_h = max(85, min(200, (len(rumors_list) + 2) * 28))
+      upd_rumors_txt = st.text_area(
+          f"飛び交う噂・表の動き（1行1件・最大{FACTION_MAX_RUMORS}件）",
+          value=rumors_text_val,
+          height=rumors_h,
+          key=f"frum_{fid}",
+          placeholder="未接触・無認知なら空欄のままでOKです（幕締めで自動更新されます）",
+      )
+
+      factions[idx]["name"] = upd_fname.strip() or fac["name"]
+      factions[idx]["active"] = upd_fact
+      factions[idx]["scope"] = upd_scope.strip()
+      factions[idx]["recognition"] = upd_rec.strip() or "未接触・無認知"
+      factions[idx]["sentiment"] = upd_sent.strip()
+      factions[idx]["rumors"] = normalize_faction_rumors(upd_rumors_txt)
 
 
 def extract_shared_facts_batch(
@@ -1110,6 +1644,65 @@ def render_bootstrap_tool(
       for c in characters
       if c.get("active", True) and c.get("name", "").strip()
   ]
+
+  # ------------------------------------------------------------------
+  # 0. 勢力・世論・評判メモリ 一括初回構築ツール（全幕要約から自動反映）
+  # ------------------------------------------------------------------
+  factions_list = st.session_state.get("factions", [])
+  active_factions_list = [
+      f for f in factions_list if f.get("active", True) and str(f.get("name", "") or "").strip()
+  ]
+  factions_inited_cnt = sum(
+      1 for f in factions_list if int(f.get("updated_act", 0) or 0) > 0
+  )
+  with st.expander(
+      f"🌍 勢力・世論・評判 一括初回構築（全幕要約から反映 / 構築済み: {factions_inited_cnt}/{len(factions_list)}勢力）",
+      expanded=False,
+  ):
+    st.caption(
+        "これまでの全幕要約から、人里・天狗・河童・鬼傑組・旧地獄・興行圏の周辺妖怪・永遠亭・命蓮寺・神霊廟など"
+        "各勢力の『現在の認知度・世論・噂』を1回のAPI呼び出しで一括構築します（目安約10〜18円）。"
+        "未接触勢力は『未接触・無認知』のまま維持され、既存のキャラ内面メモリや公開約束メモには一切触れません。"
+    )
+    if st.button(
+        f"🌍 有効な {len(active_factions_list)} 勢力の世論・評判を全幕要約から一括構築＆保存",
+        key="btn_bootstrap_factions_all",
+        type="primary",
+        disabled=(len(active_factions_list) == 0),
+        use_container_width=True,
+    ):
+      with st.spinner("全幕の要約から幻想郷の各勢力の世論・評判を構築中..."):
+        f_res_map, f_date, f_cost, f_err = bootstrap_factions_from_summaries(
+            gemini_client,
+            calc_usage_cost_fn,
+            active_factions_list,
+            st.session_state.summaries,
+            st.session_state.world_text,
+            current_act,
+        )
+        if f_err:
+          st.error(f"⚠️ 勢力・世論の構築に失敗しました: {f_err}")
+        else:
+          f_lookup = {f["id"]: f for f in factions_list}
+          upd_f_cnt = 0
+          for fid, item in f_res_map.items():
+            if fid in f_lookup:
+              apply_faction_update(
+                  f_lookup[fid], item, current_act, story_date=f_date
+              )
+              # 変化なし（未接触のまま）の勢力も構築済みマーク（updated_act）を付ける
+              f_lookup[fid]["updated_act"] = int(current_act)
+              if f_date:
+                f_lookup[fid]["updated_story_date"] = f_date
+              upd_f_cnt += 1
+          ok_fs, err_fs = sync_and_save_fn()
+          if ok_fs:
+            st.session_state.bootstrap_last_notice = (
+                f"🌍 {upd_f_cnt}勢力の世論・評判を一括構築＆保存しました（目安コスト: 約 {f_cost:.2f} 円）"
+            )
+            st.rerun()
+          else:
+            st.error(f"⚠️ 構築は完了しましたがDB保存に失敗しました: {err_fs}")
 
   # ------------------------------------------------------------------
   # A. 公開・客観事実＆約束メモ（shared_facts）だけの一括自動抽出ツール
