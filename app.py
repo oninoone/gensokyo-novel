@@ -1175,7 +1175,7 @@ def build_prompt_memo_text(world_text, characters, include_ai_memory=True, facti
       block_lines = [f"・{name}：{desc}" if desc else f"・{name}"]
       s_facts = normalize_shared_facts(c.get("shared_facts"))
       if s_facts:
-        block_lines.append(f"  └ 共有事実・約束：{' / '.join(s_facts)}")
+        block_lines.append(f"  └ 本人と真斉の共有事実・約束（他キャラ未共有）：{' / '.join(s_facts)}")
       if include_ai_memory:
         mem = normalize_ai_memory(c.get("ai_memory"))
         if has_ai_memory_content(mem):
